@@ -66,8 +66,11 @@ CHAT_MODEL = cfg("CHAT_MODEL", "google/gemini-2.5-flash")
 # Локальна модель. Заміряно 13.09.2026 на 40 архівних фразах, i9-12900F:
 #   8 потоків: медіана 0.16 с, p95 0.34 с, найгірша (11 с мови) 0.48 с,
 #   RAM +730 МБ. 14 потоків ПОВІЛЬНІШЕ (0.34 с) - E-ядра гальмують.
+# LOCAL_BACKEND: "onnx-asr" (за замовчуванням, базова багатомовна модель)
+#                "sherpa"   (sherpa-onnx, наприклад fine-tune uk+en)
+LOCAL_BACKEND = cfg("LOCAL_BACKEND", "onnx-asr").strip().lower()
 LOCAL_MODEL = cfg("LOCAL_MODEL", "nemo-parakeet-tdt-0.6b-v3")
-LOCAL_QUANT = cfg("LOCAL_QUANT", "int8")
+LOCAL_QUANT = cfg("LOCAL_QUANT", "int8").strip().lower()
 LOCAL_THREADS = int(cfg("LOCAL_THREADS", "8"))
 # Якщо локальна модель впала або ще вантажиться - фраза йде у хмару.
 LOCAL_FALLBACK = cfg("LOCAL_FALLBACK", "1").strip().lower() not in ("0", "no", "")
@@ -617,14 +620,59 @@ def transcribe_chat(data):
 # нема - фрази йдуть у хмару. Розпізнавання серіалізоване через lock: при
 # 0.16 с на фразу паралелити нема сенсу, а два прогони одночасно лише
 # б'ються за ті самі ядра.
-_local = {"model": None, "error": None, "lock": threading.Lock()}
+_local = {"model": None, "backend": None, "error": None, "lock": threading.Lock()}
 _last_engine = ["cloud"]
+
+
+def _sherpa_pick_file(model_dir, stem):
+    if LOCAL_QUANT == "int8":
+        cand = model_dir / ("%s.int8.onnx" % stem)
+        if cand.exists():
+            return str(cand)
+    cand = model_dir / ("%s.onnx" % stem)
+    if cand.exists():
+        return str(cand)
+    cand = model_dir / ("%s.int8.onnx" % stem)
+    if cand.exists():
+        return str(cand)
+    raise FileNotFoundError("Missing %s(.int8).onnx in %s" % (stem, model_dir))
 
 
 def _load_local_model():
     t0 = time.time()
     try:
         MODELS_DIR.mkdir(exist_ok=True)
+        if LOCAL_BACKEND == "sherpa":
+            import sherpa_onnx
+            model_dir = Path(LOCAL_MODEL)
+            if not model_dir.is_absolute():
+                model_dir = BASE_DIR / model_dir
+            tokens_path = model_dir / "tokens.txt"
+            if not tokens_path.exists():
+                raise FileNotFoundError("Missing tokens.txt in %s" % model_dir)
+            model = sherpa_onnx.OfflineRecognizer.from_transducer(
+                encoder=_sherpa_pick_file(model_dir, "encoder"),
+                decoder=_sherpa_pick_file(model_dir, "decoder"),
+                joiner=_sherpa_pick_file(model_dir, "joiner"),
+                tokens=str(tokens_path),
+                num_threads=LOCAL_THREADS,
+                sample_rate=SAMPLE_RATE,
+                decoding_method="greedy_search",
+                model_type="nemo_transducer",
+                provider="cpu",
+            )
+            # Прогрів: перший виклик завжди довший, хай він буде не на живій фразі.
+            stream = model.create_stream()
+            stream.accept_waveform(SAMPLE_RATE, np.zeros(SAMPLE_RATE, dtype=np.float32))
+            model.decode_stream(stream)
+            _local["backend"] = "sherpa"
+            _local["model"] = model
+            log("local model ready (sherpa): %s (%s, %d threads) in %.1f s"
+                % (LOCAL_MODEL, LOCAL_QUANT, LOCAL_THREADS, time.time() - t0))
+            return
+        if LOCAL_BACKEND != "onnx-asr":
+            raise ValueError("Unknown LOCAL_BACKEND=%r (expected 'onnx-asr' or 'sherpa')"
+                             % LOCAL_BACKEND)
         os.environ.setdefault("HF_HOME", str(MODELS_DIR))
         os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
         import onnxruntime as ort
@@ -637,6 +685,7 @@ def _load_local_model():
         # Прогрів: перший виклик завжди довший, хай він буде не на живій фразі.
         model.recognize(np.zeros(SAMPLE_RATE, dtype=np.float32),
                         sample_rate=SAMPLE_RATE)
+        _local["backend"] = "onnx-asr"
         _local["model"] = model
         log("local model ready: %s (%s, %d threads) in %.1f s"
             % (LOCAL_MODEL, LOCAL_QUANT, LOCAL_THREADS, time.time() - t0))
@@ -682,7 +731,13 @@ def transcribe_local(data):
         pcm = wf.readframes(wf.getnframes())
     audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     with _local["lock"]:
-        text = (model.recognize(audio, sample_rate=sr) or "").strip()
+        if _local["backend"] == "sherpa":
+            stream = model.create_stream()
+            stream.accept_waveform(sr, audio)
+            model.decode_stream(stream)
+            text = (stream.result.text or "").strip()
+        else:
+            text = (model.recognize(audio, sample_rate=sr) or "").strip()
     _last_lang[0] = _guess_lang(text)
     return text
 
