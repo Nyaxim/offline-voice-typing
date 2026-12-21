@@ -331,6 +331,21 @@ can do these things.
 - Brand names follow *your* pronunciation. `replacements.txt` exists for a
   reason.
 
+## Fork enhancements (`Nyaxim/offline-voice-typing`)
+
+This fork keeps the original single-file architecture and offline workflow above, and adds Windows desktop reliability and usability improvements:
+
+- **Optional `sherpa-onnx` local ASR backend** (`LOCAL_BACKEND=sherpa`) alongside `onnx-asr`, defaulting to `models\geode-parakeet-uk` (`int8`, 8 threads) for fast offline Ukrainian + English recognition.
+- **Per-Monitor DPI v2 badge placement** — places the dictation badge on the active window's monitor (preferring caret position when available) across multi-monitor and mixed-DPI setups.
+- **System tray icon & graphical Settings dialog** (`pystray` + `Pillow` + `ttk.Notebook`) — color-coded status icon, quick toggle on left-click, language & microphone submenus, dictionary hot-reload, hook reinstall, file shortcuts, clean restart (`--wait-mutex`), and a 4-tab settings UI that updates `settings.txt` in place while preserving comments.
+- **Automatic sleep / Modern Standby recovery** (`SLEEP_RECOVERY=1`) — hidden Win32 window listening to `WM_POWERBROADCAST`, `GUID_CONSOLE_DISPLAY_STATE`, and `WTS_SESSION_*` events plus a wall-clock gap detector. Cleanly tears down and reinstalls a managed `WH_KEYBOARD_LL` hook (fixing `keyboard`'s `unhook_all()` limitation and stuck modifier state), disables EcoQoS/Power Throttling (`SetProcessInformation`), and warms the model back into physical RAM after wake.
+- **Idle RAM keep-warm** (`KEEP_WARM_SEC=300`) — runs a brief silent inference while idle with the display on so Windows trims/compresses model weights less aggressively.
+- **Neural Silero VAD** (`VAD_MODE=silero`, `models\silero_vad.onnx` via `sherpa-onnx`) with automatic fallback to adaptive RMS gating.
+- **Dynamic audio input device handling** (`INPUT_DEVICE`) — refreshes PortAudio devices when idle (picking up newly plugged USB/Bluetooth mics), falls back to the system default if the chosen device disappears, and stops cleanly if a stream drops mid-dictation.
+- **Relative audio ducking** (`DUCK_ENABLED=1`, `DUCK_DIVISOR=2.5`, `DUCK_FADE_MS=180` via `pycaw`) — smoothly lowers system master volume relative to the current level while dictating and restores it on stop or exit (respecting manual volume changes and mute).
+- **Focused language defaults** — `ALLOWED_LANGS=uk,en` and `LANG_CYCLE=,uk,en` in `settings.txt` and tray/GUI menus (other languages remain supported in code and can be re-enabled anytime via `settings.txt`).
+- **Date-stamped structured logging, crash hooks & privacy** — full timestamps, `sys.excepthook` / `threading.excepthook` / `atexit` logging, memory/hook health metrics, log rotation (`LOG_MAX_MB=5`, `LOG_BACKUPS=2`), `LOG_TEXT=0` (masks recognized plaintext in `dictate.log`), and `ARCHIVE_PHRASES` toggle for `phrases/`.
+
 ## Credits
 
 - [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) — the model (CC-BY-4.0)
@@ -470,3 +485,18 @@ Parakeet немає. Решта фраз лишається на комп'юте
 кожному вимкненні там рядок `session:` з медіаною гучності голосу. Нижче
 0.03 — Windows скинув рівень входу мікрофона, підніми його в налаштуваннях
 звуку.
+
+### Що додано в цьому форку (`Nyaxim/offline-voice-typing`)
+
+Усі базові принципи та офлайн-архітектура оригіналу збережені; додатково реалізовано:
+
+- **Підтримка бекенду `sherpa-onnx`** (`LOCAL_BACKEND=sherpa`) поряд з `onnx-asr` — за замовчуванням `models\geode-parakeet-uk` (`int8`, 8 потоків) для швидкого офлайн-розпізнавання української й англійської.
+- **Плашка з урахуванням кількох моніторів та Per-Monitor DPI v2** — показується на екрані активного вікна (з пріоритетом позиції текстового курсора).
+- **Іконка в системному треї та графічне вікно налаштувань** (`pystray` + `Pillow` + `ttk.Notebook`): індикація стану кольором, лівий клік для старту/стопу, підменю мови й мікрофона, гаряче перезавантаження `replacements.txt`, перевстановлення хука, швидкі посилання на файли, коректний перезапуск (`--wait-mutex`) і 4 вкладки налаштувань зі збереженням коментарів у `settings.txt`.
+- **Автовідновлення після сну / Modern Standby** (`SLEEP_RECOVERY=1`): приховане Win32-вікно (`WM_POWERBROADCAST`, `GUID_CONSOLE_DISPLAY_STATE`, `WTS_SESSION_*`) і детектор розриву часу. Керований `WH_KEYBOARD_LL`-хук повністю знімається і перевстановлюється після пробудження зі скиданням «залиплих» модифікаторів; вимикається EcoQoS (`SetProcessInformation`); модель прогрівається назад у фізичну RAM.
+- **Підтримка моделі в RAM** (`KEEP_WARM_SEC=300`) — легкий тихий прогрів у простої при увімкненому екрані, щоб Windows рідше витісняла/стискала сторінки моделі.
+- **Нейромережевий Silero VAD** (`VAD_MODE=silero`, `models\silero_vad.onnx` через `sherpa-onnx`) з автоматичним відкатом на адаптивний RMS.
+- **Автовиявлення та вибір мікрофона** (`INPUT_DEVICE`) — оновлення списку PortAudio при кожному старті (підхоплює нові USB/Bluetooth-гарнітури), відкат на системний мікрофон при відключенні обраного та безпечна зупинка при обриві потоку.
+- **Відносне автоприглушення звуку** (`DUCK_ENABLED=1`, `DUCK_DIVISOR=2.5`, `DUCK_FADE_MS=180` через `pycaw`) — плавно зменшує системну гучність у задану кількість разів відносно поточної під час диктування та повертає після зупинки або виходу (не перезаписуючи ручну зміну чи `mute`).
+- **Мовні налаштування за замовчуванням** — лише `АВТО / UK / EN` (`ALLOWED_LANGS=uk,en`, `LANG_CYCLE=,uk,en`), без видалення підтримки інших мов із коду.
+- **Оновлене логування, ротація та приватність** — дати у кожному рядку, перехоплення необроблених винятків (`sys.excepthook`, `threading.excepthook`, `atexit`), метрики `WS`/`PM` і подій хука, ротація логів (`LOG_MAX_MB=5`, `LOG_BACKUPS=2`), `LOG_TEXT=0` (приховує текст фраз у `dictate.log`) та перемикач `ARCHIVE_PHRASES` для папки `phrases\`.

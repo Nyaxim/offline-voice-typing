@@ -10,10 +10,12 @@ text appears while you keep talking. A small always-on-top badge shows state.
 https://github.com/alex80674097219/ukrainian-voice-typing
 """
 
+import atexit
 import base64
 import ctypes
 import io
 import os
+import platform
 import queue
 import re
 import sys
@@ -74,6 +76,29 @@ LOCAL_QUANT = cfg("LOCAL_QUANT", "int8").strip().lower()
 LOCAL_THREADS = int(cfg("LOCAL_THREADS", "8"))
 # Якщо локальна модель впала або ще вантажиться - фраза йде у хмару.
 LOCAL_FALLBACK = cfg("LOCAL_FALLBACK", "1").strip().lower() not in ("0", "no", "")
+# Періодичний тихий прогрів локальної моделі у простої (сек), щоб Windows
+# рідше стискала/витісняла її сторінки з фізичної RAM. 0 = вимкнути.
+KEEP_WARM_SEC = float(cfg("KEEP_WARM_SEC", "300"))
+# Автоматичне відновлення після сну / Modern Standby (перереєстрація хука
+# клавіатури + прогрів моделі). 0 = вимкнути.
+SLEEP_RECOVERY = cfg("SLEEP_RECOVERY", "1").strip().lower() not in ("0", "no", "")
+# Аудіопристрій входу (порожнє = системний за замовчуванням).
+INPUT_DEVICE = cfg("INPUT_DEVICE", "").strip()
+# VAD (визначення мови): "silero" (через sherpa-onnx) або "rms" (простий поріг).
+VAD_MODE = cfg("VAD_MODE", "silero").strip().lower()
+VAD_MODEL = cfg("VAD_MODEL", r"models\silero_vad.onnx").strip()
+VAD_THRESHOLD = float(cfg("VAD_THRESHOLD", "0.5"))
+VAD_MIN_SPEECH = float(cfg("VAD_MIN_SPEECH", "0.25"))
+# Автоприглушення системного звуку під час диктування (Audio Ducking).
+DUCK_ENABLED = cfg("DUCK_ENABLED", "1").strip().lower() not in ("0", "no", "")
+DUCK_DIVISOR = max(1.1, float(cfg("DUCK_DIVISOR", "2.5")))
+DUCK_FADE_MS = max(0, int(float(cfg("DUCK_FADE_MS", "180"))))
+# Логування та приватність:
+# LOG_TEXT=0 приховує розпізнаний текст у dictate.log (пише лише довжину).
+LOG_TEXT = cfg("LOG_TEXT", "0").strip().lower() not in ("0", "no", "")
+LOG_MAX_MB = float(cfg("LOG_MAX_MB", "5"))
+LOG_BACKUPS = max(1, int(cfg("LOG_BACKUPS", "2")))
+ARCHIVE_PHRASES = cfg("ARCHIVE_PHRASES", "1").strip().lower() not in ("0", "no", "")
 MODELS_DIR = BASE_DIR / "models"
 # Числівники словами -> цифри ("сім тисяч п'ятсот" -> 7500). Локальна модель
 # пише числа словами; правила і винятки - у numwords.py. 0 = вимкнути.
@@ -87,7 +112,7 @@ except Exception:
 # transcribed again as FALLBACK_LANG instead of producing e.g. Belarusian.
 LANGUAGE = cfg("LANGUAGE", "").strip()
 ALLOWED_LANGS = {x.strip().lower()
-                 for x in cfg("ALLOWED_LANGS", "uk,ru,en,de").split(",")
+                 for x in cfg("ALLOWED_LANGS", "uk,en").split(",")
                  if x.strip()}
 FALLBACK_LANG = cfg("FALLBACK_LANG", "uk").strip()
 LANG_MAP = {
@@ -118,7 +143,7 @@ PROVIDER_ORDER = [p.strip() for p in cfg("PROVIDER_ORDER", "Groq,DeepInfra")
 HEDGE_AFTER = float(cfg("HEDGE_AFTER", "2.5"))
 LANG_HOTKEY = cfg("LANG_HOTKEY", "ctrl+alt+l")
 LANG_CYCLE = [x.strip() for x in
-              cfg("LANG_CYCLE", ",uk,ru,de,en").split(",")]
+              cfg("LANG_CYCLE", ",uk,en").split(",")]
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -178,7 +203,7 @@ TRANSCRIBE_PROMPT = (
 _active = False
 _stream = None
 _pasting = threading.Event()
-_state_lock = threading.Lock()
+_state_lock = threading.RLock()
 _audio_q = queue.Queue()
 _tx_q = queue.Queue()
 _out_q = queue.Queue()
@@ -192,19 +217,150 @@ _quiet_run = [0]     # скільки фраз поспіль прийшли з 
 _peak_ref = [0.12]   # типовий пік справжньої мови на цьому мікрофоні
 _stats = {"ok": 0, "drop": 0, "took": [], "peak": []}  # зведення за сесію
 _ui = None
+_log_lock = threading.Lock()
+_start_ts = time.time()
+
+
+def _mem_info():
+    """Return (working_set_mb, private_mb) for the current process, or (None, None)."""
+    try:
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.K32GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD
+        ]
+        k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        if not k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+            return None, None
+        return pmc.WorkingSetSize / (1024.0 * 1024.0), pmc.PrivateUsage / (1024.0 * 1024.0)
+    except Exception:
+        return None, None
+
+
+def _fmt_mem(ws_mb=None, pm_mb=None):
+    if ws_mb is None and pm_mb is None:
+        ws_mb, pm_mb = _mem_info()
+    if ws_mb is None:
+        return "mem=?"
+    return "WS=%.1fMB PM=%.1fMB" % (ws_mb, pm_mb)
+
+
+def _disable_power_throttling():
+    """Ask Windows not to put this background process into EcoQoS / Efficiency Mode."""
+    try:
+        from ctypes import wintypes
+
+        class _PPTS(ctypes.Structure):
+            _fields_ = [
+                ("Version", wintypes.DWORD),
+                ("ControlMask", wintypes.DWORD),
+                ("StateMask", wintypes.DWORD),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
+        ]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        hproc = k32.GetCurrentProcess()
+        # ProcessPowerThrottling = 4; EXECUTION_SPEED = 0x1; IGNORE_TIMER_RESOLUTION = 0x4
+        for mask in (0x1 | 0x4, 0x1):
+            state = _PPTS(Version=1, ControlMask=mask, StateMask=0)
+            if k32.SetProcessInformation(hproc, 4, ctypes.byref(state), ctypes.sizeof(state)):
+                log("power: EcoQoS/power throttling disabled (mask=0x%x)" % mask)
+                return True
+        err = ctypes.get_last_error()
+        log("WARNING power: SetProcessInformation failed (err=%d)" % err)
+    except Exception as exc:
+        log("WARNING power: disable throttling failed: %s" % exc)
+    return False
+
+
+def _rotate_log_if_needed():
+    if LOG_MAX_MB <= 0:
+        return
+    try:
+        if not LOG_FILE.exists():
+            return
+        limit = int(LOG_MAX_MB * 1024 * 1024)
+        if LOG_FILE.stat().st_size < limit:
+            return
+        for idx in range(LOG_BACKUPS, 0, -1):
+            src = LOG_FILE if idx == 1 else BASE_DIR / ("%s.%d" % (LOG_FILE.name, idx - 1))
+            dst = BASE_DIR / ("%s.%d" % (LOG_FILE.name, idx))
+            if src.exists():
+                if dst.exists():
+                    dst.unlink(missing_ok=True)
+                src.replace(dst)
+    except Exception:
+        pass
+
+
+def _log_text_preview(text):
+    if not text:
+        return "(empty)"
+    if LOG_TEXT:
+        return text
+    return "[hidden, %d chars, %d words]" % (len(text), len(text.split()))
 
 
 def log(msg):
-    line = "[%s] %s" % (datetime.now().strftime("%H:%M:%S"), msg)
-    try:
-        print(line)
-    except Exception:
-        pass
-    try:
-        with open(LOG_FILE, "a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-    except Exception:
-        pass
+    line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    with _log_lock:
+        try:
+            print(line)
+        except Exception:
+            pass
+        try:
+            _rotate_log_if_needed()
+            with open(LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception:
+            pass
+
+
+def _install_crash_loggers():
+    def _sys_hook(exc_type, exc_value, exc_tb):
+        txt = "".join(traceback.format_exception(exc_type, exc_value, exc_tb)).rstrip()
+        log("FATAL unhandled exception:\n%s" % txt)
+
+    def _thread_hook(args):
+        if issubclass(args.exc_type, SystemExit):
+            return
+        name = args.thread.name if args.thread else "?"
+        txt = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)).rstrip()
+        log("ERROR unhandled exception in thread %s:\n%s" % (name, txt))
+
+    sys.excepthook = _sys_hook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_hook
+    atexit.register(
+        lambda: (
+            _restore_volume_sync(),
+            log("process exiting (pid=%d, uptime=%.0fs, %s)"
+                % (os.getpid(), time.time() - _start_ts, _fmt_mem())),
+        )
+    )
 
 
 def beep(kind):
@@ -449,6 +605,8 @@ class Badge:
 def ui(state, text, visible=True, alpha=None):
     if _ui is not None:
         _ui.set(state, text, visible, alpha)
+    if state in ("idle", "speech", "work", "error", "fade", "off"):
+        _tray_set_state(state if visible else "off")
 
 
 def get_api_key():
@@ -667,8 +825,8 @@ def _load_local_model():
             model.decode_stream(stream)
             _local["backend"] = "sherpa"
             _local["model"] = model
-            log("local model ready (sherpa): %s (%s, %d threads) in %.1f s"
-                % (LOCAL_MODEL, LOCAL_QUANT, LOCAL_THREADS, time.time() - t0))
+            log("local model ready (sherpa): %s (%s, %d threads) in %.1f s (%s)"
+                % (LOCAL_MODEL, LOCAL_QUANT, LOCAL_THREADS, time.time() - t0, _fmt_mem()))
             return
         if LOCAL_BACKEND != "onnx-asr":
             raise ValueError("Unknown LOCAL_BACKEND=%r (expected 'onnx-asr' or 'sherpa')"
@@ -687,8 +845,8 @@ def _load_local_model():
                         sample_rate=SAMPLE_RATE)
         _local["backend"] = "onnx-asr"
         _local["model"] = model
-        log("local model ready: %s (%s, %d threads) in %.1f s"
-            % (LOCAL_MODEL, LOCAL_QUANT, LOCAL_THREADS, time.time() - t0))
+        log("local model ready: %s (%s, %d threads) in %.1f s (%s)"
+            % (LOCAL_MODEL, LOCAL_QUANT, LOCAL_THREADS, time.time() - t0, _fmt_mem()))
     except Exception as exc:
         _local["error"] = exc
         log("ERROR local model failed to load: %s" % exc)
@@ -698,6 +856,42 @@ def _load_local_model():
             ui("show", "локальна модель не завантажилась - працюю через хмару",
                True)
             threading.Timer(4.0, lambda: _ui and _ui.hide()).start()
+
+
+def _warmup_local_model(reason, quiet_if_healthy=False):
+    """Run a tiny silent inference to touch model pages and pull them back into RAM."""
+    model = _local["model"]
+    if model is None:
+        return False
+    if not _local["lock"].acquire(blocking=False):
+        log("warmup[%s]: skipped (model busy)" % reason)
+        return False
+    ws_before, pm_before = _mem_info()
+    t0 = time.time()
+    try:
+        zeros = np.zeros(SAMPLE_RATE, dtype=np.float32)
+        if _local["backend"] == "sherpa":
+            stream = model.create_stream()
+            stream.accept_waveform(SAMPLE_RATE, zeros)
+            model.decode_stream(stream)
+        else:
+            model.recognize(zeros, sample_rate=SAMPLE_RATE)
+        took = time.time() - t0
+        ws_after, pm_after = _mem_info()
+        if quiet_if_healthy and ws_before is not None and ws_after is not None \
+                and ws_before >= 400.0 and abs(ws_after - ws_before) < 100.0:
+            return True
+        if ws_before is not None and ws_after is not None:
+            log("warmup[%s]: done in %.2fs (WS %.1fMB -> %.1fMB, PM %.1fMB)"
+                % (reason, took, ws_before, ws_after, pm_after))
+        else:
+            log("warmup[%s]: done in %.2fs" % (reason, took))
+        return True
+    except Exception as exc:
+        log("WARNING warmup[%s]: failed: %s" % (reason, exc))
+        return False
+    finally:
+        _local["lock"].release()
 
 
 def _guess_lang(text):
@@ -946,8 +1140,148 @@ def is_filler(text, dur, peak):
     return dur < 2.0 or peak < 0.55 * _peak_ref[0]
 
 
+_audio_lock = threading.Lock()
+_active_input_name = [""]
+_vad = {"obj": None, "mode": "rms", "error": None, "lock": threading.Lock()}
+
+
+def _refresh_portaudio():
+    """Re-initialize PortAudio while idle so newly connected USB/BT mics appear."""
+    with _state_lock:
+        if _active:
+            return False
+    try:
+        sd._terminate()
+        sd._initialize()
+        return True
+    except Exception as exc:
+        log("WARNING audio refresh failed: %s" % exc)
+        return False
+
+
+def _default_hostapi_index():
+    try:
+        default_in = sd.default.device[0]
+        if default_in is not None and default_in >= 0:
+            return sd.query_devices(default_in)["hostapi"]
+    except Exception:
+        pass
+    try:
+        return sd.default.hostapi
+    except Exception:
+        return 0
+
+
+def _list_input_devices(refresh=False):
+    """Return deduplicated list of (index, name, is_default) input devices."""
+    if refresh and not _active:
+        _refresh_portaudio()
+    result = []
+    try:
+        default_in = sd.default.device[0]
+        host_idx = _default_hostapi_index()
+        devices = sd.query_devices()
+        seen = set()
+        for i, d in enumerate(devices):
+            if d.get("max_input_channels", 0) <= 0:
+                continue
+            if d.get("hostapi") != host_idx:
+                continue
+            name = (d.get("name") or "").strip()
+            if not name or name.lower().startswith("microsoft sound mapper"):
+                continue
+            if name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            result.append((i, name, i == default_in))
+    except Exception as exc:
+        log("WARNING list_input_devices failed: %s" % exc)
+    return result
+
+
+def _resolve_input_device(refresh=False):
+    """Return (device_index_or_None, display_name, fell_back_to_default)."""
+    if refresh and not _active:
+        _refresh_portaudio()
+    try:
+        default_info = sd.query_devices(kind="input")
+        default_name = (default_info.get("name") or "default").strip()
+    except Exception as exc:
+        return None, "unknown (%s)" % exc, False
+    want = INPUT_DEVICE.strip()
+    if not want:
+        return None, default_name, False
+    devices = _list_input_devices(refresh=False)
+    want_low = want.lower()
+    for idx, name, _ in devices:
+        if name.lower() == want_low:
+            return idx, name, False
+    for idx, name, _ in devices:
+        if want_low in name.lower():
+            return idx, name, False
+    # Fallback search across all host APIs if the preferred one didn't match.
+    try:
+        for idx, d in enumerate(sd.query_devices()):
+            if d.get("max_input_channels", 0) > 0:
+                name = (d.get("name") or "").strip()
+                if want_low == name.lower() or want_low in name.lower():
+                    return idx, name, False
+    except Exception:
+        pass
+    log("WARNING input device %r not found - falling back to system default (%s)"
+        % (want, default_name))
+    return None, default_name, True
+
+
+def _load_silero_vad():
+    """Load Silero VAD through sherpa-onnx. Falls back cleanly to RMS on error."""
+    with _vad["lock"]:
+        if VAD_MODE != "silero":
+            _vad["obj"] = None
+            _vad["mode"] = "rms"
+            _vad["error"] = None
+            log("VAD mode: rms")
+            return False
+        try:
+            import sherpa_onnx as so
+            model_path = Path(VAD_MODEL)
+            if not model_path.is_absolute():
+                model_path = BASE_DIR / model_path
+            if not model_path.exists():
+                raise FileNotFoundError("Missing VAD model: %s" % model_path)
+            cfg_v = so.VadModelConfig()
+            cfg_v.silero_vad.model = str(model_path)
+            cfg_v.silero_vad.threshold = max(0.05, min(0.95, float(VAD_THRESHOLD)))
+            cfg_v.silero_vad.min_speech_duration = max(0.05, float(VAD_MIN_SPEECH))
+            cfg_v.silero_vad.min_silence_duration = max(0.15, float(SILENCE_TAIL))
+            cfg_v.silero_vad.max_speech_duration = float(MAX_PHRASE)
+            cfg_v.silero_vad.window_size = BLOCK
+            cfg_v.sample_rate = SAMPLE_RATE
+            cfg_v.num_threads = 1
+            cfg_v.provider = "cpu"
+            if not cfg_v.validate():
+                raise ValueError("Invalid Silero VAD config")
+            detector = so.VoiceActivityDetector(cfg_v, buffer_size_in_seconds=35)
+            _vad["obj"] = detector
+            _vad["mode"] = "silero"
+            _vad["error"] = None
+            log("VAD ready (silero): %s (thr=%.2f, min_speech=%.2fs, min_silence=%.2fs)"
+                % (VAD_MODEL, cfg_v.silero_vad.threshold,
+                   cfg_v.silero_vad.min_speech_duration,
+                   cfg_v.silero_vad.min_silence_duration))
+            return True
+        except Exception as exc:
+            _vad["obj"] = None
+            _vad["mode"] = "rms"
+            _vad["error"] = str(exc)
+            log("WARNING Silero VAD failed (%s) - falling back to rms" % exc)
+            return False
+
+
 def archive(data, text):
     """Keep the last phrases as WAV so models can be compared on real voice."""
+    if not ARCHIVE_PHRASES:
+        return
     try:
         d = BASE_DIR / "phrases"
         d.mkdir(exist_ok=True)
@@ -1000,7 +1334,7 @@ def _do_transcribe(item):
     took = time.time() - t0
     log("phrase %.1fs peak=%.4f gain=x%.1f %s=%.2fs lang=%s -> %s"
         % (dur, peak, gain, _last_engine[0], took, _last_lang[0],
-           text or "(empty)"))
+           _log_text_preview(text)))
     _stats["ok"] += 1
     _stats["took"].append(took)
     _stats["peak"].append(peak)
@@ -1018,13 +1352,16 @@ def _do_transcribe(item):
     elif _quiet_run[0] < 3:
         _quiet_run[0] = 0
     if text and is_filler(text, dur, peak):
-        log("drop: filler hallucination %r (%.1fs peak=%.4f)"
-            % (text, dur, peak))
+        log("drop: filler hallucination %s (%.1fs peak=%.4f)"
+            % (repr(text) if LOG_TEXT else _log_text_preview(text), dur, peak))
         return None, None, seq, cut_at
     if text:
         fixed = fix_terms(text)
         if fixed != text:
-            log("terms: %r -> %r" % (text, fixed))
+            if LOG_TEXT:
+                log("terms: %r -> %r" % (text, fixed))
+            else:
+                log("terms: replaced (%d -> %d chars)" % (len(text), len(fixed)))
             text = fixed
         if NUMBERS and _numwords is not None:
             try:
@@ -1033,13 +1370,19 @@ def _do_transcribe(item):
                 log("numbers: error %s" % exc)
                 digits = text
             if digits != text:
-                log("numbers: %r -> %r" % (text, digits))
+                if LOG_TEXT:
+                    log("numbers: %r -> %r" % (text, digits))
+                else:
+                    log("numbers: converted (%d -> %d chars)" % (len(text), len(digits)))
                 text = digits
                 # Другий прохід словника - для назв із цифрами, які з'являються
                 # лише після перетворення: "Avante 99" -> "Avante99".
                 again = fix_terms(text)
                 if again != text:
-                    log("terms: %r -> %r" % (text, again))
+                    if LOG_TEXT:
+                        log("terms: %r -> %r" % (text, again))
+                    else:
+                        log("terms: replaced (%d -> %d chars)" % (len(text), len(again)))
                     text = again
     return text, data, seq, cut_at
 
@@ -1088,7 +1431,7 @@ def paster_worker():
                     paste(text if glue else " " + text)
                 except Exception as exc:
                     # Текст уже розпізнано - не губити його мовчки.
-                    log("ERROR paste failed (%s), text was: %s" % (exc, text))
+                    log("ERROR paste failed (%s), text: %s" % (exc, _log_text_preview(text)))
                     ui("error", "не вдалося вставити - буфер зайнятий")
                     beep("error")
                     time.sleep(0.5)
@@ -1106,7 +1449,8 @@ def paster_worker():
 
 
 def segmenter_worker():
-    """Cuts the incoming stream into phrases at natural pauses."""
+    """Cuts the incoming stream into phrases using Silero VAD (preferred)
+    or adaptive RMS gating as fallback."""
     floor = [None]
     last = [None]   # (seq, коли фразу відрізали) - для склейки після паузи
     preroll = deque(maxlen=max(1, int(PRE_ROLL_SEC / BLOCK_SEC)))
@@ -1115,47 +1459,112 @@ def segmenter_worker():
     voiced_sec = 0.0
     silence = 0.0
     speaking = False
+    silero_speaking = False
 
-    def flush():
-        nonlocal phrase, speaking, silence, voiced, voiced_sec
-        if phrase:
-            audio = np.concatenate(phrase)
-            dur = len(audio) / float(SAMPLE_RATE)
-            peak = float(np.abs(audio).max()) if audio.size else 0.0
-            # Поріг відносний до шуму, а не фіксований: інакше падіння
-            # рівня мікрофона мовчки з'їдає слова (див. коментар до PEAK_SNR).
+    def _emit_phrase(audio, voiced_s, via_silero=False):
+        dur = len(audio) / float(SAMPLE_RATE)
+        peak = float(np.abs(audio).max()) if audio.size else 0.0
+        if via_silero:
+            if dur < MIN_PHRASE:
+                _stats["drop"] += 1
+                log("drop[silero]: too short %.2fs peak=%.4f" % (dur, peak))
+                return
+            if peak < MIN_PEAK * 0.5:
+                _stats["drop"] += 1
+                log("drop[silero]: too quiet %.2fs peak=%.4f" % (dur, peak))
+                return
+        else:
             noise = floor[0] if floor[0] else 0.0
             gate = max(MIN_PEAK, noise * PEAK_SNR)
             if dur < MIN_PHRASE:
                 _stats["drop"] += 1
                 log("drop: too short %.2fs peak=%.4f" % (dur, peak))
-            elif peak < gate:
+                return
+            if peak < gate:
                 _stats["drop"] += 1
                 log("drop: too quiet %.2fs peak=%.4f gate=%.4f noise=%.4f"
                     % (dur, peak, gate, noise))
-            elif voiced_sec < MIN_VOICED:
+                return
+            if voiced_s < MIN_VOICED:
                 _stats["drop"] += 1
                 log("drop: only %.2fs voiced in %.2fs peak=%.4f"
-                    % (voiced_sec, dur, peak))
-            else:
-                _seq[0] += 1
-                _last_voice[0] = time.time()
-                last[0] = (_seq[0], time.time())
-                _tx_q.put((audio, dur, peak, voiced_sec, _seq[0],
-                           time.time()))
+                    % (voiced_s, dur, peak))
+                return
+        _seq[0] += 1
+        now = time.time()
+        _last_voice[0] = now
+        last[0] = (_seq[0], now)
+        _tx_q.put((audio, dur, peak, voiced_s, _seq[0], now))
+
+    def flush():
+        nonlocal phrase, speaking, silence, voiced, voiced_sec
+        if phrase:
+            audio = np.concatenate(phrase)
+            _emit_phrase(audio, voiced_sec, via_silero=False)
         phrase = []
         speaking = False
         silence = 0.0
         voiced = 0
         voiced_sec = 0.0
 
+    def _drain_silero(vad_obj):
+        emitted = False
+        while not vad_obj.empty():
+            seg = vad_obj.front
+            samples = np.asarray(seg.samples, dtype=np.float32)
+            vad_obj.pop()
+            if samples.size:
+                _emit_phrase(samples, len(samples) / float(SAMPLE_RATE), via_silero=True)
+                emitted = True
+        return emitted
+
     while True:
         block = _audio_q.get()
+        vad_obj = _vad["obj"] if _vad["mode"] == "silero" else None
+
         if block is None:
+            if vad_obj is not None:
+                with _vad["lock"]:
+                    try:
+                        vad_obj.flush()
+                        _drain_silero(vad_obj)
+                    except Exception as exc:
+                        log("WARNING silero flush failed: %s" % exc)
+                    try:
+                        vad_obj.reset()
+                    except Exception:
+                        pass
+                silero_speaking = False
             flush()
             floor[0] = None
             preroll.clear()
             continue
+
+        if vad_obj is not None:
+            try:
+                with _vad["lock"]:
+                    if _vad["obj"] is vad_obj:
+                        vad_obj.accept_waveform(block.astype(np.float32, copy=False))
+                        detected = bool(vad_obj.is_speech_detected())
+                        if detected and not silero_speaking:
+                            silero_speaking = True
+                            if last[0] and time.time() - last[0][1] < JOIN_WINDOW:
+                                with _cont_lock:
+                                    _cont[last[0][0]] = True
+                            last[0] = None
+                            ui("speech", "* говорите")
+                        elif not detected and silero_speaking:
+                            silero_speaking = False
+                        if _drain_silero(vad_obj) and _active:
+                            ui("work", "... розпізнаю")
+                        continue
+            except Exception as exc:
+                log("WARNING silero error (%s) - switching to rms fallback" % exc)
+                with _vad["lock"]:
+                    _vad["obj"] = None
+                    _vad["mode"] = "rms"
+                silero_speaking = False
+
         rms = float(np.sqrt(np.mean(block ** 2)))
         # Рівень шуму має падати швидко і зростати майже ніколи. Інакше
         # довга гучна мова сама задирає поріг, і короткі слова після неї
@@ -1201,12 +1610,27 @@ def segmenter_worker():
 
 
 def idle_watchdog():
-    """Вимикає диктування після тиші. Увімкнений мікрофон - це ризик:
-    чужа розмова поруч може потрапити у відкритий чат."""
+    """Вимикає диктування після тиші або при відключенні мікрофона."""
     warned = [False]
     while True:
         time.sleep(0.5)
-        if not _active or IDLE_OFF <= 0:
+        if not _active:
+            warned[0] = False
+            continue
+        try:
+            if _stream is None or not _stream.active:
+                log("WARNING audio stream lost mid-dictation - stopping")
+                warned[0] = False
+                stop_dictation()
+                ui("error", "мікрофон відключено")
+                beep("error")
+                continue
+        except Exception as exc:
+            log("WARNING audio stream check failed: %s" % exc)
+            warned[0] = False
+            stop_dictation()
+            continue
+        if IDLE_OFF <= 0:
             warned[0] = False
             continue
         idle = time.time() - _last_voice[0]
@@ -1226,27 +1650,194 @@ def idle_watchdog():
             ui("idle", "* диктування")
 
 
+_duck_lock = threading.Lock()
+_duck_state = {"ducked": False, "saved_vol": None, "target_vol": None, "gen": 0, "warned": False}
+
+
+def _with_endpoint_volume(fn):
+    """Run fn(endpoint_volume) on a COM-initialized thread using pycaw."""
+    import comtypes
+    from pycaw.pycaw import AudioUtilities
+
+    did_init = False
+    try:
+        comtypes.CoInitialize()
+        did_init = True
+    except Exception:
+        pass
+    try:
+        speakers = AudioUtilities.GetSpeakers()
+        if speakers is None:
+            return None
+        return fn(speakers.EndpointVolume)
+    finally:
+        if did_init:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _fade_volume(vol_iface, target, gen):
+    target = max(0.0, min(1.0, float(target)))
+    cur = float(vol_iface.GetMasterVolumeLevelScalar())
+    steps = 8 if DUCK_FADE_MS > 0 else 1
+    step_sleep = (DUCK_FADE_MS / 1000.0) / steps if steps > 1 else 0.0
+    for i in range(1, steps + 1):
+        if _duck_state["gen"] != gen:
+            return False
+        nxt = cur + (target - cur) * (i / float(steps))
+        vol_iface.SetMasterVolumeLevelScalar(max(0.0, min(1.0, nxt)), None)
+        if step_sleep > 0 and i < steps:
+            time.sleep(step_sleep)
+    return True
+
+
+def _duck_volume(delay=0.22):
+    """Smoothly lower system master volume while dictating."""
+    if not DUCK_ENABLED:
+        return
+    with _duck_lock:
+        _duck_state["gen"] += 1
+        gen = _duck_state["gen"]
+
+    def _run():
+        if delay > 0:
+            time.sleep(delay)
+        if not _active or not DUCK_ENABLED or _duck_state["gen"] != gen:
+            return
+        try:
+            def _do(ev):
+                if ev.GetMute():
+                    return None
+                cur = float(ev.GetMasterVolumeLevelScalar())
+                with _duck_lock:
+                    if _duck_state["gen"] != gen or not _active:
+                        return None
+                    if not _duck_state["ducked"]:
+                        if cur <= 0.02:
+                            return None
+                        target = max(0.01, cur / DUCK_DIVISOR)
+                        _duck_state["saved_vol"] = cur
+                        _duck_state["target_vol"] = target
+                        _duck_state["ducked"] = True
+                    else:
+                        target = _duck_state["target_vol"]
+                        if target is None:
+                            return None
+                ok = _fade_volume(ev, target, gen)
+                return (cur, target) if ok else None
+
+            res = _with_endpoint_volume(_do)
+            if res is not None:
+                log("duck: %.0f%% -> %.0f%%" % (res[0] * 100, res[1] * 100))
+        except Exception as exc:
+            if not _duck_state["warned"]:
+                _duck_state["warned"] = True
+                log("WARNING duck failed: %s" % exc)
+
+    threading.Thread(target=_run, name="audio-duck", daemon=True).start()
+
+
+def _restore_volume(sync=False):
+    """Smoothly restore system master volume after dictation stops."""
+    with _duck_lock:
+        if not _duck_state["ducked"] or _duck_state["saved_vol"] is None:
+            _duck_state["gen"] += 1
+            return
+        _duck_state["gen"] += 1
+        gen = _duck_state["gen"]
+        saved = _duck_state["saved_vol"]
+        ducked_target = _duck_state["target_vol"] if _duck_state["target_vol"] is not None else 0.0
+
+    def _run():
+        try:
+            def _do(ev):
+                cur = float(ev.GetMasterVolumeLevelScalar())
+                # Якщо користувач сам крутив гучність (підняв помітно вище рівня
+                # приглушення або замутив), не перезаписуємо його вибір.
+                if ev.GetMute() or cur > ducked_target + 0.12:
+                    return ("skipped", cur, saved)
+                if sync:
+                    ev.SetMasterVolumeLevelScalar(max(0.0, min(1.0, saved)), None)
+                    return ("restored", cur, saved)
+                ok = _fade_volume(ev, saved, gen)
+                return ("restored", cur, saved) if ok else None
+
+            res = _with_endpoint_volume(_do)
+            with _duck_lock:
+                if _duck_state["gen"] == gen:
+                    _duck_state["ducked"] = False
+                    _duck_state["saved_vol"] = None
+                    _duck_state["target_vol"] = None
+            if res is not None:
+                if res[0] == "restored":
+                    log("duck: restored %.0f%% -> %.0f%%" % (res[1] * 100, res[2] * 100))
+                else:
+                    log("duck: restore skipped (volume changed manually to %.0f%%)" % (res[1] * 100))
+        except Exception as exc:
+            with _duck_lock:
+                if _duck_state["gen"] == gen:
+                    _duck_state["ducked"] = False
+                    _duck_state["saved_vol"] = None
+                    _duck_state["target_vol"] = None
+            if not _duck_state["warned"]:
+                _duck_state["warned"] = True
+                log("WARNING duck restore failed: %s" % exc)
+
+    if sync:
+        _run()
+    else:
+        threading.Thread(target=_run, name="audio-unduck", daemon=True).start()
+
+
+def _restore_volume_sync():
+    _restore_volume(sync=True)
+
+
 def start_dictation():
     global _active, _stream
     with _state_lock:
         if _active:
             return
-        try:
-            _stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS,
-                                     blocksize=BLOCK, callback=audio_callback)
-            _stream.start()
-        except Exception as exc:
-            log("ERROR microphone: %s" % exc)
-            ui("error", "нет микрофона")
-            beep("error")
-            _stream = None
-            return
+        with _audio_lock:
+            dev_idx, dev_name, fell_back = _resolve_input_device(refresh=True)
+            try:
+                _stream = sd.InputStream(device=dev_idx, samplerate=SAMPLE_RATE,
+                                         channels=CHANNELS, blocksize=BLOCK,
+                                         callback=audio_callback)
+                _stream.start()
+            except Exception as exc:
+                log("WARNING mic %r failed (%s) - retrying default device" % (dev_name, exc))
+                try:
+                    sd._terminate()
+                    sd._initialize()
+                    dev_name = sd.query_devices(kind="input")["name"].strip()
+                    _stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS,
+                                             blocksize=BLOCK, callback=audio_callback)
+                    _stream.start()
+                    fell_back = True
+                except Exception as exc2:
+                    log("ERROR microphone: %s" % exc2)
+                    ui("error", "немає мікрофона")
+                    beep("error")
+                    _stream = None
+                    return
+            prev_dev = _active_input_name[0]
+            _active_input_name[0] = dev_name
+            if prev_dev and prev_dev != dev_name:
+                log("audio input switched: %r -> %r" % (prev_dev, dev_name))
         _active = True
     _last_voice[0] = time.time()
     _quiet_run[0] = 0
-    log("dictation ON")
+    extra = " (fallback)" if fell_back else ""
+    log("dictation ON (mic=%s%s, vad=%s, duck=%s)"
+        % (_active_input_name[0], extra, _vad["mode"],
+           ("÷%g" % DUCK_DIVISOR) if DUCK_ENABLED else "off"))
     beep("on")
+    _duck_volume(delay=0.22)
     ui("idle", "* диктування увімкнено")
+    _tray_refresh()
 
 
 def _log_session_summary():
@@ -1287,10 +1878,13 @@ def stop_dictation():
         _stream = None
     _audio_q.put(None)
     _tx_q.put(None)
+    _restore_volume(sync=False)
     log("dictation OFF")
     _log_session_summary()
     beep("off")
     ui("off", "диктування вимкнено")
+    _tray_set_state("off")
+    _tray_refresh()
     threading.Timer(1.6, lambda: _ui and _ui.hide()).start()
 
 
@@ -1337,6 +1931,7 @@ def cycle_language():
         label = nxt.upper() if nxt else "АВТО"
         log("forced language -> %s" % (nxt or "auto"))
         ui("work", "мова: %s" % label)
+        _tray_refresh()
         threading.Timer(
             1.8, lambda: ui("idle", "* диктування") if _active
             else (_ui and _ui.hide())).start()
@@ -1404,9 +1999,1232 @@ def toggle():
 
 
 _mutex = []
+_kb_hook_lock = threading.Lock()
+_kb_hook_state = {
+    "hhook": None,
+    "tid": None,
+    "thread": None,
+    "cb_ref": None,
+    "orig_direct_cb": None,
+    "last_key_ts": 0.0,
+    "key_count": 0,
+}
+_recovery_lock = threading.Lock()
+_recovery_state = {
+    "last_run_mono": 0.0,
+    "pending_timer": None,
+    "display_state": None,
+    "display_off_mono": None,
+    "suspend_mono": None,
+    "last_health_log_mono": 0.0,
+    "last_ws_mb": None,
+}
 
 
-def _single_instance():
+def _fmt_key_age():
+    ts = _kb_hook_state["last_key_ts"]
+    if not ts:
+        return "never"
+    return "%.1fs" % max(0.0, time.time() - ts)
+
+
+def _start_managed_kb_hook():
+    """Install keyboard's Windows WH_KEYBOARD_LL hook on a managed thread so we
+    can cleanly unhook it and reinstall after Modern Standby / sleep."""
+    import keyboard._winkeyboard as wk
+    from ctypes import wintypes
+
+    listener = keyboard._listener
+    if _kb_hook_state["orig_direct_cb"] is None:
+        orig_cb = listener.direct_callback
+        _kb_hook_state["orig_direct_cb"] = orig_cb
+
+        def _tracked_direct_cb(event):
+            _kb_hook_state["last_key_ts"] = time.time()
+            _kb_hook_state["key_count"] += 1
+            return orig_cb(event)
+
+        listener.direct_callback = _tracked_direct_cb
+
+    listener.lock.acquire()
+    try:
+        if not listener.listening:
+            listener.init()
+            listener.listening = True
+            listener.processing_thread = threading.Thread(target=listener.process, daemon=True)
+            listener.processing_thread.start()
+    finally:
+        listener.lock.release()
+
+    ready = threading.Event()
+    box = {}
+
+    def _hook_loop():
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentThreadId.restype = wintypes.DWORD
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        u32.GetMessageW.restype = ctypes.c_int
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+
+        tid = k32.GetCurrentThreadId()
+        orig_set_hook = wk.SetWindowsHookEx
+        orig_atexit_reg = wk.atexit.register
+
+        def _capture_set_hook(idHook, lpfn, hMod, dwThreadId):
+            hhook = orig_set_hook(idHook, lpfn, hMod, dwThreadId)
+            box["hhook"] = hhook
+            box["cb_ref"] = lpfn
+            if not hhook:
+                box["err"] = ctypes.get_last_error()
+            return hhook
+
+        def _skip_atexit(*args, **kwargs):
+            return None
+
+        try:
+            wk.SetWindowsHookEx = _capture_set_hook
+            wk.atexit.register = _skip_atexit
+            wk.prepare_intercept(listener.direct_callback)
+        except Exception as exc:
+            box["exc"] = exc
+            ready.set()
+            return
+        finally:
+            wk.SetWindowsHookEx = orig_set_hook
+            wk.atexit.register = orig_atexit_reg
+
+        box["tid"] = tid
+        ready.set()
+        if not box.get("hhook"):
+            return
+
+        msg = wintypes.MSG()
+        while True:
+            ret = u32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                break
+            u32.TranslateMessage(ctypes.byref(msg))
+            u32.DispatchMessageW(ctypes.byref(msg))
+
+    t = threading.Thread(target=_hook_loop, name="kb-ll-hook", daemon=True)
+    t.start()
+    ready.wait(timeout=3.0)
+    if "exc" in box:
+        raise box["exc"]
+    _kb_hook_state["hhook"] = box.get("hhook")
+    _kb_hook_state["tid"] = box.get("tid")
+    _kb_hook_state["thread"] = t
+    _kb_hook_state["cb_ref"] = box.get("cb_ref")
+    if not _kb_hook_state["hhook"]:
+        log("ERROR keyboard hook: SetWindowsHookExW failed (err=%s)" % box.get("err"))
+        return False
+    return True
+
+
+def _stop_managed_kb_hook():
+    import keyboard._winkeyboard as wk
+    from ctypes import wintypes
+
+    old_hhook = _kb_hook_state.get("hhook")
+    old_tid = _kb_hook_state.get("tid")
+    old_thread = _kb_hook_state.get("thread")
+    unhook_ok = None
+    unhook_err = 0
+
+    if old_hhook:
+        try:
+            unhook_ok = bool(wk.UnhookWindowsHookEx(old_hhook))
+            if not unhook_ok:
+                unhook_err = ctypes.get_last_error()
+        except Exception:
+            unhook_ok = False
+    if old_tid:
+        try:
+            WM_QUIT = 0x0012
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+            u32.PostThreadMessageW(old_tid, WM_QUIT, 0, 0)
+        except Exception:
+            pass
+    if old_thread and old_thread.is_alive() and old_thread is not threading.current_thread():
+        old_thread.join(timeout=1.5)
+    _kb_hook_state["hhook"] = None
+    _kb_hook_state["tid"] = None
+    _kb_hook_state["thread"] = None
+    _kb_hook_state["cb_ref"] = None
+    return old_hhook, unhook_ok, unhook_err
+
+
+def _reset_keyboard_state():
+    try:
+        import keyboard._winkeyboard as wk
+        wk.shift_is_pressed = False
+        wk.altgr_is_pressed = False
+        wk.ignore_next_right_alt = False
+    except Exception:
+        pass
+    try:
+        with keyboard._pressed_events_lock:
+            keyboard._pressed_events.clear()
+            keyboard._logically_pressed_keys.clear()
+            keyboard._listener.active_modifiers.clear()
+            keyboard._listener.modifier_states.clear()
+    except Exception:
+        pass
+    _tap["last"] = 0.0
+    _tap["down"] = 0.0
+    _tap["clean"] = False
+
+
+def _register_all_hotkeys(log_details=True):
+    suppressed = {k.strip().lower() for k in SUPPRESS.split(",") if k.strip()}
+    registered = []
+    # HOTKEY=none - жодних окремих клавіш, лише подвійний Ctrl (19.11.2026:
+    # Num Lock / Scroll Lock / Pause заважали PrintScreen і роботі).
+    for combo in [c.strip() for c in HOTKEY.split(",") if c.strip()]:
+        if combo.lower() in ("none", "off", "-"):
+            continue
+        try:
+            keyboard.add_hotkey(combo, make_toggle(combo),
+                                suppress=combo.lower() in suppressed)
+            registered.append(combo)
+        except Exception as exc:
+            log("WARNING hotkey %r not registered: %s" % (combo, exc))
+    if not registered and not DOUBLE_TAP:
+        return registered
+    if log_details:
+        log("hotkeys: %s" % (", ".join(registered) or "none (double tap only)"))
+    if LANG_HOTKEY:
+        try:
+            keyboard.add_hotkey(LANG_HOTKEY, cycle_language)
+            if log_details:
+                log("language switch: %s (cycle: %s)"
+                    % (LANG_HOTKEY, " -> ".join(x or "auto" for x in LANG_CYCLE)))
+        except Exception as exc:
+            log("WARNING language hotkey: %s" % exc)
+    if DOUBLE_TAP:
+        try:
+            install_double_tap(DOUBLE_TAP)
+            if log_details:
+                log("double tap: %s" % DOUBLE_TAP)
+        except Exception as exc:
+            log("WARNING double tap %r failed: %s" % (DOUBLE_TAP, exc))
+    return registered
+
+
+def _reinstall_kb_hooks(reason):
+    with _kb_hook_lock:
+        old_hhook, unhook_ok, unhook_err = _stop_managed_kb_hook()
+        _reset_keyboard_state()
+        try:
+            keyboard.unhook_all()
+        except Exception as exc:
+            log("WARNING recovery[%s]: unhook_all failed: %s" % (reason, exc))
+        _register_all_hotkeys(log_details=False)
+        ok = _start_managed_kb_hook()
+        new_hhook = _kb_hook_state.get("hhook")
+        old_s = ("0x%x" % old_hhook) if old_hhook else "none"
+        new_s = ("0x%x" % new_hhook) if new_hhook else "none"
+        extra = "" if unhook_ok is None else (" unhook_ok=%s" % unhook_ok + (" err=%d" % unhook_err if not unhook_ok else ""))
+        log("recovery[%s]: kb hook reinstalled (%s -> %s, ok=%s%s)" % (reason, old_s, new_s, ok, extra))
+        return ok
+
+
+def _run_recovery(reason):
+    with _recovery_lock:
+        _recovery_state["pending_timer"] = None
+        now_mono = time.monotonic()
+        if now_mono - _recovery_state["last_run_mono"] < 8.0:
+            return
+        _recovery_state["last_run_mono"] = now_mono
+
+    ws_before, pm_before = _mem_info()
+    log("recovery[%s]: start (active=%s, keys=%d, last_key_age=%s, %s)"
+        % (reason, _active, _kb_hook_state["key_count"], _fmt_key_age(),
+           _fmt_mem(ws_before, pm_before)))
+
+    _disable_power_throttling()
+    _reinstall_kb_hooks(reason)
+
+    if _active:
+        try:
+            stream_alive = _stream is not None and bool(_stream.active)
+        except Exception:
+            stream_alive = False
+        log("recovery[%s]: dictation was active across sleep (stream_alive=%s)"
+            % (reason, stream_alive))
+        if not stream_alive:
+            stop_dictation()
+
+    if _local["model"] is not None:
+        _warmup_local_model("recovery:" + reason)
+
+
+def _schedule_recovery(reason, delay=2.0):
+    with _recovery_lock:
+        if time.monotonic() - _recovery_state["last_run_mono"] < 8.0:
+            return
+        prev = _recovery_state["pending_timer"]
+        if prev is not None:
+            return
+        t = threading.Timer(delay, _run_recovery, args=(reason,))
+        t.daemon = True
+        _recovery_state["pending_timer"] = t
+        t.start()
+
+
+def _power_monitor_worker():
+    """Hidden Win32 top-level window listening for classic sleep/resume,
+    Modern Standby display power transitions, and session lock/unlock."""
+    from ctypes import wintypes
+
+    WM_POWERBROADCAST = 0x0218
+    PBT_APMSUSPEND = 0x0004
+    PBT_APMRESUMESUSPEND = 0x0007
+    PBT_APMRESUMEAUTOMATIC = 0x0012
+    PBT_POWERSETTINGCHANGE = 0x8013
+    WM_WTSSESSION_CHANGE = 0x02B1
+    WTS_SESSION_LOCK = 0x7
+    WTS_SESSION_UNLOCK = 0x8
+    WM_DESTROY = 0x0002
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    # {6fe69556-704a-47a0-8f24-c28d936fda47}
+    GUID_CONSOLE_DISPLAY_STATE = _GUID(
+        0x6FE69556, 0x704A, 0x47A0,
+        (ctypes.c_ubyte * 8)(0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47),
+    )
+
+    class _PBS(ctypes.Structure):
+        _fields_ = [
+            ("PowerSetting", _GUID),
+            ("DataLength", wintypes.DWORD),
+            ("Data", ctypes.c_ubyte * 4),
+        ]
+
+    WNDPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t
+    )
+
+    class _WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+        ]
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+
+    k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    k32.GetModuleHandleW.restype = wintypes.HINSTANCE
+    u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+    u32.DefWindowProcW.restype = ctypes.c_ssize_t
+    u32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+    u32.RegisterClassW.restype = wintypes.ATOM
+    u32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+    ]
+    u32.CreateWindowExW.restype = wintypes.HWND
+    u32.RegisterPowerSettingNotification.argtypes = [wintypes.HANDLE, ctypes.POINTER(_GUID), wintypes.DWORD]
+    u32.RegisterPowerSettingNotification.restype = ctypes.c_void_p
+    u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    u32.GetMessageW.restype = ctypes.c_int
+    u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    wts.WTSRegisterSessionNotification.argtypes = [wintypes.HWND, wintypes.DWORD]
+    wts.WTSRegisterSessionNotification.restype = wintypes.BOOL
+
+    def _wndproc(hwnd, msg, wparam, lparam):
+        try:
+            if msg == WM_POWERBROADCAST:
+                if wparam == PBT_APMSUSPEND:
+                    _recovery_state["suspend_mono"] = time.monotonic()
+                    log("power: suspending (PBT_APMSUSPEND, %s, last_key_age=%s)"
+                        % (_fmt_mem(), _fmt_key_age()))
+                elif wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
+                    kind = "PBT_APMRESUMEAUTOMATIC" if wparam == PBT_APMRESUMEAUTOMATIC else "PBT_APMRESUMESUSPEND"
+                    susp = _recovery_state["suspend_mono"]
+                    dur = (" after %.1fs" % (time.monotonic() - susp)) if susp else ""
+                    _recovery_state["suspend_mono"] = None
+                    log("power: resuming (%s%s, %s)" % (kind, dur, _fmt_mem()))
+                    _schedule_recovery(kind, delay=2.0)
+                elif wparam == PBT_POWERSETTINGCHANGE and lparam:
+                    pbs = ctypes.cast(lparam, ctypes.POINTER(_PBS)).contents
+                    if pbs.PowerSetting.Data1 == GUID_CONSOLE_DISPLAY_STATE.Data1 and pbs.DataLength >= 4:
+                        val = int.from_bytes(bytes(pbs.Data[:4]), "little")
+                        prev = _recovery_state["display_state"]
+                        _recovery_state["display_state"] = val
+                        if val == 0 and prev != 0:
+                            _recovery_state["display_off_mono"] = time.monotonic()
+                            log("power: display OFF (Modern Standby / screen off, %s)" % _fmt_mem())
+                        elif val == 2 and prev != 2:
+                            log("power: display DIMMED")
+                        elif val == 1 and prev == 0:
+                            off_ts = _recovery_state["display_off_mono"]
+                            off_dur = (time.monotonic() - off_ts) if off_ts else 0.0
+                            _recovery_state["display_off_mono"] = None
+                            log("power: display ON (was off %.1fs, %s)" % (off_dur, _fmt_mem()))
+                            if off_dur >= 3.0:
+                                _schedule_recovery("display-on-%.0fs" % off_dur, delay=2.0)
+                return 1
+            elif msg == WM_WTSSESSION_CHANGE:
+                if wparam == WTS_SESSION_LOCK:
+                    log("power: session LOCK (%s)" % _fmt_mem())
+                elif wparam == WTS_SESSION_UNLOCK:
+                    log("power: session UNLOCK (%s, last_key_age=%s)" % (_fmt_mem(), _fmt_key_age()))
+                    _schedule_recovery("session-unlock", delay=1.5)
+            elif msg == WM_DESTROY:
+                return 0
+        except Exception as exc:
+            log("WARNING power wndproc: %s" % exc)
+        return u32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    wndproc_cb = WNDPROC(_wndproc)
+    hinst = k32.GetModuleHandleW(None)
+    cls_name = "OfflineVoiceTypingPowerMon_%d" % os.getpid()
+    wc = _WNDCLASSW()
+    wc.lpfnWndProc = wndproc_cb
+    wc.hInstance = hinst
+    wc.lpszClassName = cls_name
+    atom = u32.RegisterClassW(ctypes.byref(wc))
+    if not atom:
+        log("WARNING power: RegisterClassW failed (err=%d)" % ctypes.get_last_error())
+        return
+    hwnd = u32.CreateWindowExW(
+        0, cls_name, cls_name, 0, 0, 0, 0, 0, None, None, hinst, None
+    )
+    if not hwnd:
+        log("WARNING power: CreateWindowExW failed (err=%d)" % ctypes.get_last_error())
+        return
+    hnotify = u32.RegisterPowerSettingNotification(hwnd, ctypes.byref(GUID_CONSOLE_DISPLAY_STATE), 0)
+    wts_ok = bool(wts.WTSRegisterSessionNotification(hwnd, 0))
+    log("power: monitor active (display_notify=%s, wts_notify=%s, keep_warm=%.0fs)"
+        % (bool(hnotify), wts_ok, KEEP_WARM_SEC))
+
+    msg = wintypes.MSG()
+    while True:
+        ret = u32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+        if ret <= 0:
+            break
+        u32.TranslateMessage(ctypes.byref(msg))
+        u32.DispatchMessageW(ctypes.byref(msg))
+
+
+def _health_watchdog_worker():
+    """Detects wall-clock gaps (sleep/freeze), logs memory trimming, and keeps
+    the local model warm in physical RAM while idle."""
+    prev_wall = time.time()
+    last_warm_mono = time.monotonic()
+    _recovery_state["last_health_log_mono"] = time.monotonic()
+    while True:
+        time.sleep(5.0)
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        gap = now_wall - prev_wall
+        prev_wall = now_wall
+
+        if SLEEP_RECOVERY and gap > 20.0:
+            log("power: wall-clock gap %.1fs detected (sleep/standby/freeze, %s)"
+                % (gap, _fmt_mem()))
+            _schedule_recovery("time-gap-%.0fs" % gap, delay=2.0)
+            last_warm_mono = now_mono
+            continue
+
+        ws_mb, pm_mb = _mem_info()
+        display_off = (_recovery_state["display_state"] == 0)
+
+        # Log memory health every 30 min, or early if Windows heavily trims WS.
+        if ws_mb is not None and pm_mb is not None:
+            prev_ws = _recovery_state["last_ws_mb"]
+            _recovery_state["last_ws_mb"] = ws_mb
+            since_log = now_mono - _recovery_state["last_health_log_mono"]
+            trimmed_hard = (pm_mb > 700.0 and ws_mb < 250.0 and since_log > 600.0)
+            dropped_big = (prev_ws is not None and prev_ws - ws_mb > 250.0 and since_log > 120.0)
+            periodic = since_log >= 1800.0
+            if trimmed_hard or dropped_big or periodic:
+                tag = "trimmed" if trimmed_hard else ("drop" if dropped_big else "periodic")
+                log("health[%s]: %s active=%s display=%s keys=%d last_key_age=%s"
+                    % (tag, _fmt_mem(ws_mb, pm_mb), _active,
+                       _recovery_state["display_state"], _kb_hook_state["key_count"],
+                       _fmt_key_age()))
+                _recovery_state["last_health_log_mono"] = now_mono
+
+        # Keep local model pages hot in physical RAM while idle and screen is on.
+        if KEEP_WARM_SEC > 0 and _local["model"] is not None and not _active and not display_off:
+            if now_mono - last_warm_mono >= KEEP_WARM_SEC:
+                _warmup_local_model("keep-warm", quiet_if_healthy=True)
+                last_warm_mono = time.monotonic()
+
+
+# ----------------------------------------------------- tray & settings UI ---
+_tray = {"icon": None, "state": "off", "icons": {}, "devices_cache": []}
+_settings_win = [None]
+_shutting_down = [False]
+
+
+def _make_tray_icon_image(state):
+    """Draw a crisp 64x64 microphone icon colored by current state."""
+    from PIL import Image, ImageDraw
+    palette = {
+        "off": ("#4b5563", "#e5e7eb"),
+        "idle": ("#15803d", "#dcfce7"),
+        "speech": ("#dc2626", "#fee2e2"),
+        "work": ("#d97706", "#fef3c7"),
+        "error": ("#991b1b", "#fecaca"),
+        "fade": ("#475569", "#cbd5e1"),
+    }
+    bg, fg = palette.get(state, palette["off"])
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    # Rounded square / circle background
+    draw.ellipse((2, 2, 62, 62), fill=bg)
+    # Microphone capsule
+    draw.rounded_rectangle((22, 11, 42, 37), radius=10, fill=fg)
+    # Stand cradle
+    draw.arc((16, 20, 48, 44), start=0, end=180, fill=fg, width=4)
+    # Stem & base
+    draw.line((32, 44, 32, 53), fill=fg, width=4)
+    draw.line((22, 53, 42, 53), fill=fg, width=4)
+    return img
+
+
+def _tray_tooltip():
+    state_labels = {
+        "off": "Очікування",
+        "idle": "Слухає",
+        "speech": "Мовлення",
+        "work": "Розпізнавання",
+        "error": "Помилка",
+        "fade": "Автовимкнення",
+    }
+    st = state_labels.get(_tray["state"], _tray["state"])
+    lang = (_forced_lang[0] or "АВТО").upper()
+    mic = _active_input_name[0] or INPUT_DEVICE or "за замовчуванням"
+    if len(mic) > 36:
+        mic = mic[:33] + "..."
+    return "Offline Voice Typing — %s | %s | %s" % (st, lang, mic)
+
+
+def _tray_set_state(state):
+    _tray["state"] = state
+    icon = _tray.get("icon")
+    if icon is None:
+        return
+    try:
+        img = _tray["icons"].get(state)
+        if img is not None:
+            icon.icon = img
+        icon.title = _tray_tooltip()
+    except Exception:
+        pass
+
+
+def _tray_refresh():
+    icon = _tray.get("icon")
+    if icon is None:
+        return
+    try:
+        icon.title = _tray_tooltip()
+        icon.update_menu()
+    except Exception:
+        pass
+
+
+def _open_path(path):
+    try:
+        p = Path(path)
+        if not p.exists():
+            if p.suffix:
+                p.write_text("", encoding="utf-8")
+            else:
+                p.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(p))
+    except Exception as exc:
+        log("WARNING open path %s failed: %s" % (path, exc))
+
+
+def _set_language_direct(code):
+    _forced_lang[0] = code
+    label = code.upper() if code else "АВТО"
+    log("forced language -> %s (tray)" % (code or "auto"))
+    ui("work", "мова: %s" % label)
+    threading.Timer(
+        1.5, lambda: ui("idle", "* диктування") if _active
+        else (_ui and _ui.hide())).start()
+    _tray_refresh()
+
+
+def _select_input_device(device_name):
+    global INPUT_DEVICE
+    INPUT_DEVICE = device_name
+    _settings["INPUT_DEVICE"] = device_name
+    save_settings_file({"INPUT_DEVICE": device_name})
+    log("input device selected -> %r" % (device_name or "system default"))
+    if _active:
+        def _restart_mic():
+            stop_dictation()
+            time.sleep(0.25)
+            start_dictation()
+        threading.Thread(target=_restart_mic, daemon=True).start()
+    else:
+        _, resolved, _ = _resolve_input_device(refresh=True)
+        _active_input_name[0] = resolved
+    _tray_refresh()
+
+
+def reload_replacements():
+    global REPLACEMENTS
+    REPLACEMENTS = _load_replacements()
+    log("replacements reloaded: %d rules" % len(REPLACEMENTS))
+    ui("work", "словник: %d правил" % len(REPLACEMENTS))
+    threading.Timer(
+        1.6, lambda: ui("idle", "* диктування") if _active
+        else (_ui and _ui.hide())).start()
+
+
+def save_settings_file(updates):
+    """Update settings.txt in place while preserving comments and layout."""
+    normalized = {k.strip().upper(): str(v).strip() for k, v in updates.items()}
+    lines = SETTINGS_FILE.read_text(encoding="utf-8").splitlines() if SETTINGS_FILE.exists() else []
+    seen = set()
+    out = []
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip().upper()
+            if key in normalized:
+                out.append("%s=%s" % (key, normalized[key]))
+                seen.add(key)
+                continue
+        out.append(raw)
+    missing = [k for k in normalized if k not in seen]
+    if missing:
+        if out and out[-1].strip():
+            out.append("")
+        out.append("# --- Оновлено через графічне меню ---")
+        for k in missing:
+            out.append("%s=%s" % (k, normalized[k]))
+    SETTINGS_FILE.write_text("\n".join(out) + "\n", encoding="utf-8")
+    _settings.update(normalized)
+
+
+def _apply_runtime_settings(updates):
+    """Apply hot-reloadable settings immediately without restart.
+    Returns list of keys that still require a full restart."""
+    global INPUT_DEVICE, VAD_MODE, VAD_MODEL, VAD_THRESHOLD, VAD_MIN_SPEECH
+    global SILENCE_TAIL, JOIN_WINDOW, MIN_PHRASE, IDLE_OFF, IDLE_WARN
+    global NUMBERS, LOG_TEXT, LOG_MAX_MB, LOG_BACKUPS, ARCHIVE_PHRASES
+    global KEEP_WARM_SEC, SLEEP_RECOVERY, TAP_GAP, TAP_MAX_HOLD
+    global DUCK_ENABLED, DUCK_DIVISOR, DUCK_FADE_MS
+    global MIN_PEAK, PEAK_SNR, MIN_VOICED, ABS_FLOOR, SNR_FACTOR, MAX_GAIN
+    global LANGUAGE, LANG_CYCLE
+
+    restart_keys = {
+        "ENGINE", "LOCAL_BACKEND", "LOCAL_MODEL", "LOCAL_QUANT", "LOCAL_THREADS",
+        "LOCAL_FALLBACK", "STT_MODEL", "STT_RESERVE", "HOTKEY", "DOUBLE_TAP",
+        "LANG_HOTKEY", "SUPPRESS", "MAX_PARALLEL",
+    }
+    needs_restart = []
+    vad_changed = False
+
+    for k, v in updates.items():
+        ku = k.upper()
+        vs = str(v).strip()
+        if ku in restart_keys:
+            if vs != _prev_or_default(ku):
+                needs_restart.append(ku)
+        if ku == "INPUT_DEVICE":
+            INPUT_DEVICE = vs
+        elif ku == "VAD_MODE":
+            if vs.lower() != VAD_MODE:
+                vad_changed = True
+            VAD_MODE = vs.lower()
+        elif ku == "VAD_MODEL":
+            if vs != VAD_MODEL:
+                vad_changed = True
+            VAD_MODEL = vs
+        elif ku == "VAD_THRESHOLD":
+            val = float(vs)
+            if val != VAD_THRESHOLD:
+                vad_changed = True
+            VAD_THRESHOLD = val
+        elif ku == "VAD_MIN_SPEECH":
+            val = float(vs)
+            if val != VAD_MIN_SPEECH:
+                vad_changed = True
+            VAD_MIN_SPEECH = val
+        elif ku == "SILENCE_TAIL":
+            val = float(vs)
+            if val != SILENCE_TAIL:
+                vad_changed = True
+            SILENCE_TAIL = val
+        elif ku == "JOIN_WINDOW":
+            JOIN_WINDOW = float(vs)
+        elif ku == "MIN_PHRASE":
+            MIN_PHRASE = float(vs)
+        elif ku == "IDLE_OFF":
+            IDLE_OFF = float(vs)
+        elif ku == "IDLE_WARN":
+            IDLE_WARN = float(vs)
+        elif ku == "NUMBERS":
+            NUMBERS = vs.lower() not in ("0", "no", "", "false")
+        elif ku == "LOG_TEXT":
+            LOG_TEXT = vs.lower() not in ("0", "no", "", "false")
+        elif ku == "LOG_MAX_MB":
+            LOG_MAX_MB = float(vs)
+        elif ku == "LOG_BACKUPS":
+            LOG_BACKUPS = max(1, int(float(vs)))
+        elif ku == "ARCHIVE_PHRASES":
+            ARCHIVE_PHRASES = vs.lower() not in ("0", "no", "", "false")
+        elif ku == "KEEP_WARM_SEC":
+            KEEP_WARM_SEC = float(vs)
+        elif ku == "SLEEP_RECOVERY":
+            SLEEP_RECOVERY = vs.lower() not in ("0", "no", "", "false")
+        elif ku == "DUCK_ENABLED":
+            DUCK_ENABLED = vs.lower() not in ("0", "no", "", "false")
+            if not DUCK_ENABLED:
+                _restore_volume(sync=False)
+        elif ku == "DUCK_DIVISOR":
+            DUCK_DIVISOR = max(1.1, float(vs))
+        elif ku == "DUCK_FADE_MS":
+            DUCK_FADE_MS = max(0, int(float(vs)))
+        elif ku == "TAP_GAP":
+            TAP_GAP = float(vs)
+        elif ku == "TAP_MAX_HOLD":
+            TAP_MAX_HOLD = float(vs)
+        elif ku == "MIN_PEAK":
+            MIN_PEAK = float(vs)
+        elif ku == "PEAK_SNR":
+            PEAK_SNR = float(vs)
+        elif ku == "MIN_VOICED":
+            MIN_VOICED = float(vs)
+        elif ku == "ABS_FLOOR":
+            ABS_FLOOR = float(vs)
+        elif ku == "SNR_FACTOR":
+            SNR_FACTOR = float(vs)
+        elif ku == "MAX_GAIN":
+            MAX_GAIN = float(vs)
+        elif ku == "LANGUAGE":
+            LANGUAGE = vs
+            _forced_lang[0] = vs
+        elif ku == "LANG_CYCLE":
+            LANG_CYCLE = [x.strip() for x in vs.split(",")]
+
+    if vad_changed:
+        threading.Thread(target=_load_silero_vad, daemon=True).start()
+    _tray_refresh()
+    return needs_restart
+
+
+_initial_settings = dict(_settings)
+
+
+def _prev_or_default(key):
+    return _initial_settings.get(key, "")
+
+
+def _open_settings_dialog():
+    """Schedule Tkinter Settings window on the main UI thread."""
+    if _ui is None:
+        return
+    _ui.root.after(0, _show_settings_dialog)
+
+
+def _show_settings_dialog():
+    from tkinter import ttk, messagebox, filedialog
+
+    existing = _settings_win[0]
+    if existing is not None:
+        try:
+            if existing.winfo_exists():
+                existing.deiconify()
+                existing.lift()
+                existing.focus_force()
+                return
+        except Exception:
+            pass
+
+    win = tk.Toplevel(_ui.root)
+    win.title("Налаштування — Offline Voice Typing")
+    win.attributes("-topmost", False)
+    _settings_win[0] = win
+
+    style = ttk.Style(win)
+    try:
+        style.theme_use("vista")
+    except Exception:
+        pass
+
+    # Pack the bottom action bar FIRST so Tk always reserves its height
+    # and never clips the Save / Cancel buttons on smaller or scaled screens.
+    bar = ttk.Frame(win, padding=(10, 6, 10, 10))
+    bar.pack(side="bottom", fill="x")
+    ttk.Separator(win, orient="horizontal").pack(side="bottom", fill="x", padx=10)
+
+    nb = ttk.Notebook(win)
+    nb.pack(side="top", fill="both", expand=True, padx=10, pady=(10, 4))
+
+    tab_main = ttk.Frame(nb, padding=12)
+    tab_ctrl = ttk.Frame(nb, padding=12)
+    tab_audio = ttk.Frame(nb, padding=12)
+    tab_sys = ttk.Frame(nb, padding=12)
+    nb.add(tab_main, text="Основне")
+    nb.add(tab_ctrl, text="Керування")
+    nb.add(tab_audio, text="Аудіо та VAD")
+    nb.add(tab_sys, text="Система та логи")
+
+    vars_map = {}
+
+    def _var_str(key, default):
+        v = tk.StringVar(value=str(_settings.get(key, default)))
+        vars_map[key] = v
+        return v
+
+    def _var_bool(key, default):
+        raw = str(_settings.get(key, "1" if default else "0")).strip().lower()
+        v = tk.BooleanVar(value=raw not in ("0", "no", "", "false"))
+        vars_map[key] = v
+        return v
+
+    def _row(parent, r, label, widget):
+        ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", padx=(0, 12), pady=5)
+        widget.grid(row=r, column=1, sticky="ew", pady=5)
+
+    for tab in (tab_main, tab_ctrl, tab_audio, tab_sys):
+        tab.columnconfigure(1, weight=1)
+
+    # --- Tab 1: Основне ---
+    _row(tab_main, 0, "Рушій (ENGINE):",
+         ttk.Combobox(tab_main, textvariable=_var_str("ENGINE", ENGINE),
+                      values=("local", "stt", "chat"), state="readonly"))
+    _row(tab_main, 1, "Локальний бекенд:",
+         ttk.Combobox(tab_main, textvariable=_var_str("LOCAL_BACKEND", LOCAL_BACKEND),
+                      values=("sherpa", "onnx-asr"), state="readonly"))
+
+    model_frame = ttk.Frame(tab_main)
+    model_var = _var_str("LOCAL_MODEL", LOCAL_MODEL)
+    ttk.Entry(model_frame, textvariable=model_var).pack(side="left", fill="x", expand=True)
+
+    def _browse_model():
+        chosen = filedialog.askdirectory(initialdir=str(MODELS_DIR), title="Оберіть папку моделі")
+        if chosen:
+            try:
+                rel = Path(chosen).resolve().relative_to(BASE_DIR.resolve())
+                model_var.set(str(rel))
+            except Exception:
+                model_var.set(chosen)
+
+    ttk.Button(model_frame, text="Огляд...", width=9, command=_browse_model).pack(side="left", padx=(6, 0))
+    _row(tab_main, 2, "Локальна модель:", model_frame)
+
+    _row(tab_main, 3, "Квантування:",
+         ttk.Combobox(tab_main, textvariable=_var_str("LOCAL_QUANT", LOCAL_QUANT),
+                      values=("int8", "fp32"), state="readonly"))
+    _row(tab_main, 4, "Потоки CPU (LOCAL_THREADS):",
+         ttk.Spinbox(tab_main, from_=1, to=24, textvariable=_var_str("LOCAL_THREADS", LOCAL_THREADS)))
+    _row(tab_main, 5, "Мова за замовчуванням:",
+         ttk.Combobox(tab_main, textvariable=_var_str("LANGUAGE", LANGUAGE),
+                      values=("", "uk", "en"), state="normal"))
+    _row(tab_main, 6, "Цикл мов (LANG_CYCLE):",
+         ttk.Entry(tab_main, textvariable=_var_str("LANG_CYCLE", ",".join(LANG_CYCLE))))
+    _row(tab_main, 7, "Клавіша зміни мови:",
+         ttk.Entry(tab_main, textvariable=_var_str("LANG_HOTKEY", LANG_HOTKEY)))
+    ttk.Checkbutton(tab_main, text="Переводити числівники в цифри (NUMBERS)",
+                    variable=_var_bool("NUMBERS", NUMBERS)).grid(
+        row=8, column=0, columnspan=2, sticky="w", pady=(8, 3))
+    ttk.Checkbutton(tab_main, text="Резерв у хмару при помилці локальної моделі (LOCAL_FALLBACK)",
+                    variable=_var_bool("LOCAL_FALLBACK", LOCAL_FALLBACK)).grid(
+        row=9, column=0, columnspan=2, sticky="w", pady=3)
+    ttk.Label(tab_main, text="Примітка: зміна рушія, моделі, потоків або клавіш потребує перезапуску.",
+              foreground="#555555").grid(row=10, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+    # --- Tab 2: Керування ---
+    _row(tab_ctrl, 0, "Гаряча клавіша (HOTKEY):",
+         ttk.Entry(tab_ctrl, textvariable=_var_str("HOTKEY", HOTKEY)))
+    _row(tab_ctrl, 1, "Подвійний тап (DOUBLE_TAP):",
+         ttk.Combobox(tab_ctrl, textvariable=_var_str("DOUBLE_TAP", DOUBLE_TAP),
+                      values=("ctrl", "shift", "alt", ""), state="readonly"))
+    _row(tab_ctrl, 2, "Пауза між тапами, с (TAP_GAP):",
+         ttk.Entry(tab_ctrl, textvariable=_var_str("TAP_GAP", TAP_GAP)))
+    _row(tab_ctrl, 3, "Макс. утримання, с (TAP_MAX_HOLD):",
+         ttk.Entry(tab_ctrl, textvariable=_var_str("TAP_MAX_HOLD", TAP_MAX_HOLD)))
+    _row(tab_ctrl, 4, "Автовимкнення тиші, с (IDLE_OFF):",
+         ttk.Entry(tab_ctrl, textvariable=_var_str("IDLE_OFF", IDLE_OFF)))
+    _row(tab_ctrl, 5, "Попередження до вимк., с (IDLE_WARN):",
+         ttk.Entry(tab_ctrl, textvariable=_var_str("IDLE_WARN", IDLE_WARN)))
+    _row(tab_ctrl, 6, "Пауза кінця фрази, с (SILENCE_TAIL):",
+         ttk.Entry(tab_ctrl, textvariable=_var_str("SILENCE_TAIL", SILENCE_TAIL)))
+    _row(tab_ctrl, 7, "Вікно склейки речень, с (JOIN_WINDOW):",
+         ttk.Entry(tab_ctrl, textvariable=_var_str("JOIN_WINDOW", JOIN_WINDOW)))
+    _row(tab_ctrl, 8, "Мін. довжина фрази, с (MIN_PHRASE):",
+         ttk.Entry(tab_ctrl, textvariable=_var_str("MIN_PHRASE", MIN_PHRASE)))
+
+    # --- Tab 3: Аудіо та VAD ---
+    mic_frame = ttk.Frame(tab_audio)
+    mic_var = _var_str("INPUT_DEVICE", INPUT_DEVICE)
+    mic_combo = ttk.Combobox(mic_frame, textvariable=mic_var, state="normal")
+    mic_combo.pack(side="left", fill="x", expand=True)
+
+    def _reload_mics(refresh=False):
+        devs = _list_input_devices(refresh=refresh)
+        mic_combo["values"] = [""] + [name for _, name, _ in devs]
+
+    ttk.Button(mic_frame, text="Оновити", width=9,
+               command=lambda: _reload_mics(refresh=True)).pack(side="left", padx=(6, 0))
+    _reload_mics(refresh=False)
+    _row(tab_audio, 0, "Мікрофон (порожньо = системний):", mic_frame)
+    _row(tab_audio, 1, "Режим VAD (VAD_MODE):",
+         ttk.Combobox(tab_audio, textvariable=_var_str("VAD_MODE", VAD_MODE),
+                      values=("silero", "rms"), state="readonly"))
+    _row(tab_audio, 2, "Модель Silero VAD:",
+         ttk.Entry(tab_audio, textvariable=_var_str("VAD_MODEL", VAD_MODEL)))
+    _row(tab_audio, 3, "Поріг Silero (0.1–0.9):",
+         ttk.Entry(tab_audio, textvariable=_var_str("VAD_THRESHOLD", VAD_THRESHOLD)))
+    _row(tab_audio, 4, "Мін. мова Silero, с:",
+         ttk.Entry(tab_audio, textvariable=_var_str("VAD_MIN_SPEECH", VAD_MIN_SPEECH)))
+    ttk.Checkbutton(tab_audio, text="Автоприглушення системного звуку під час диктування (DUCK_ENABLED)",
+                    variable=_var_bool("DUCK_ENABLED", DUCK_ENABLED)).grid(
+        row=5, column=0, columnspan=2, sticky="w", pady=(8, 2))
+    _row(tab_audio, 6, "У скільки разів тихіше / Фейд, мс:",
+         _pair_entry(tab_audio, _var_str("DUCK_DIVISOR", DUCK_DIVISOR), _var_str("DUCK_FADE_MS", DUCK_FADE_MS)))
+    ttk.Separator(tab_audio, orient="horizontal").grid(
+        row=7, column=0, columnspan=2, sticky="ew", pady=8)
+    ttk.Label(tab_audio, text="Резервний RMS-фільтр (використовується при VAD_MODE=rms):",
+              foreground="#555555").grid(row=8, column=0, columnspan=2, sticky="w", pady=(0, 4))
+    _row(tab_audio, 9, "MIN_PEAK / PEAK_SNR:",
+         _pair_entry(tab_audio, _var_str("MIN_PEAK", MIN_PEAK), _var_str("PEAK_SNR", PEAK_SNR)))
+    _row(tab_audio, 10, "MIN_VOICED / ABS_FLOOR:",
+         _pair_entry(tab_audio, _var_str("MIN_VOICED", MIN_VOICED), _var_str("ABS_FLOOR", ABS_FLOOR)))
+    _row(tab_audio, 11, "SNR_FACTOR / MAX_GAIN:",
+         _pair_entry(tab_audio, _var_str("SNR_FACTOR", SNR_FACTOR), _var_str("MAX_GAIN", MAX_GAIN)))
+
+    # --- Tab 4: Система та логи ---
+    ttk.Checkbutton(tab_sys, text="Автовідновлення після сну / Modern Standby (SLEEP_RECOVERY)",
+                    variable=_var_bool("SLEEP_RECOVERY", SLEEP_RECOVERY)).grid(
+        row=0, column=0, columnspan=2, sticky="w", pady=3)
+    _row(tab_sys, 1, "Тихий прогрів RAM, с (0 = вимк.):",
+         ttk.Entry(tab_sys, textvariable=_var_str("KEEP_WARM_SEC", KEEP_WARM_SEC)))
+    ttk.Checkbutton(tab_sys, text="Записувати розпізнаний текст у dictate.log (LOG_TEXT)",
+                    variable=_var_bool("LOG_TEXT", LOG_TEXT)).grid(
+        row=2, column=0, columnspan=2, sticky="w", pady=(8, 3))
+    ttk.Checkbutton(tab_sys, text="Архівувати WAV/текст останніх фраз у phrases\\ (ARCHIVE_PHRASES)",
+                    variable=_var_bool("ARCHIVE_PHRASES", ARCHIVE_PHRASES)).grid(
+        row=3, column=0, columnspan=2, sticky="w", pady=3)
+    _row(tab_sys, 4, "Макс. розмір логу, МБ (LOG_MAX_MB):",
+         ttk.Entry(tab_sys, textvariable=_var_str("LOG_MAX_MB", LOG_MAX_MB)))
+    _row(tab_sys, 5, "Архівних логів (LOG_BACKUPS):",
+         ttk.Spinbox(tab_sys, from_=1, to=10, textvariable=_var_str("LOG_BACKUPS", LOG_BACKUPS)))
+
+    ttk.Separator(tab_sys, orient="horizontal").grid(
+        row=6, column=0, columnspan=2, sticky="ew", pady=10)
+    hhook = _kb_hook_state.get("hhook")
+    status_txt = (
+        "PID: %d  |  %s\n"
+        "Хук клавіатури: %s (подій: %d, останнє: %s)\n"
+        "Активний VAD: %s%s\n"
+        "Модель: %s (%s)\n"
+        "Мікрофон: %s"
+    ) % (
+        os.getpid(), _fmt_mem(),
+        ("0x%x" % hhook) if hhook else "не встановлено",
+        _kb_hook_state["key_count"], _fmt_key_age(),
+        _vad["mode"], (" (err: %s)" % _vad["error"]) if _vad["error"] else "",
+        LOCAL_MODEL, "готова" if _local["model"] is not None else "не завантажена",
+        _active_input_name[0] or "системний",
+    )
+    ttk.Label(tab_sys, text=status_txt, justify="left", foreground="#333333").grid(
+        row=7, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+    quick = ttk.Frame(tab_sys)
+    quick.grid(row=8, column=0, columnspan=2, sticky="w")
+    ttk.Button(quick, text="Перевстановити хук",
+               command=lambda: threading.Thread(target=_reinstall_kb_hooks, args=("gui",), daemon=True).start()).pack(side="left", padx=(0, 6))
+    ttk.Button(quick, text="Відкрити лог", command=lambda: _open_path(LOG_FILE)).pack(side="left", padx=(0, 6))
+    ttk.Button(quick, text="Словник", command=lambda: _open_path(REPL_FILE)).pack(side="left", padx=(0, 6))
+    ttk.Button(quick, text="Папка проєкту", command=lambda: _open_path(BASE_DIR)).pack(side="left")
+
+    # --- Bottom action bar callbacks & buttons (already packed at bottom) ---
+    def _collect_and_save(do_restart=False):
+        float_keys = {
+            "TAP_GAP", "TAP_MAX_HOLD", "IDLE_OFF", "IDLE_WARN", "SILENCE_TAIL",
+            "JOIN_WINDOW", "MIN_PHRASE", "VAD_THRESHOLD", "VAD_MIN_SPEECH",
+            "MIN_PEAK", "PEAK_SNR", "MIN_VOICED", "ABS_FLOOR", "SNR_FACTOR",
+            "MAX_GAIN", "KEEP_WARM_SEC", "LOG_MAX_MB", "DUCK_DIVISOR",
+        }
+        int_keys = {"LOCAL_THREADS", "LOG_BACKUPS", "DUCK_FADE_MS"}
+        updates = {}
+        try:
+            for k, v in vars_map.items():
+                if isinstance(v, tk.BooleanVar):
+                    updates[k] = "1" if v.get() else "0"
+                else:
+                    s = v.get().strip()
+                    if k in float_keys:
+                        float(s.replace(",", "."))
+                        s = s.replace(",", ".")
+                    elif k in int_keys:
+                        int(s)
+                    updates[k] = s
+        except ValueError as exc:
+            messagebox.showerror("Помилка вводу", "Перевірте числові поля:\n%s" % exc, parent=win)
+            return
+
+        try:
+            save_settings_file(updates)
+        except Exception as exc:
+            messagebox.showerror("Помилка збереження", str(exc), parent=win)
+            return
+
+        needs_restart = _apply_runtime_settings(updates)
+        log("settings saved via GUI (%d keys, restart_needed=%s)" % (len(updates), needs_restart))
+        if do_restart:
+            win.destroy()
+            _settings_win[0] = None
+            restart_app()
+            return
+        if needs_restart:
+            if messagebox.askyesno(
+                "Потрібен перезапуск",
+                "Збережено! Щоб застосувати ці параметри, потрібен перезапуск:\n%s\n\nПерезапустити зараз?"
+                % ", ".join(needs_restart),
+                parent=win,
+            ):
+                win.destroy()
+                _settings_win[0] = None
+                restart_app()
+                return
+        win.destroy()
+        _settings_win[0] = None
+
+    ttk.Button(bar, text="Скасувати", command=win.destroy).pack(side="right", padx=(6, 0))
+    ttk.Button(bar, text="Зберегти і перезапустити",
+               command=lambda: _collect_and_save(do_restart=True)).pack(side="right", padx=(6, 0))
+    ttk.Button(bar, text="Зберегти",
+               command=lambda: _collect_and_save(do_restart=False)).pack(side="right")
+
+    win.update_idletasks()
+    sw = win.winfo_screenwidth()
+    sh = win.winfo_screenheight()
+    w = min(max(win.winfo_reqwidth() + 24, 650), max(600, sw - 80))
+    h = min(max(win.winfo_reqheight() + 20, 600), max(540, sh - 100))
+    win.geometry("%dx%d" % (w, h))
+    win.minsize(min(600, w), min(520, h))
+    win.protocol("WM_DELETE_WINDOW", win.destroy)
+    win.lift()
+    win.focus_force()
+
+
+def _pair_entry(parent, v1, v2):
+    from tkinter import ttk
+    f = ttk.Frame(parent)
+    ttk.Entry(f, textvariable=v1, width=12).pack(side="left", fill="x", expand=True)
+    ttk.Label(f, text=" / ").pack(side="left")
+    ttk.Entry(f, textvariable=v2, width=12).pack(side="left", fill="x", expand=True)
+    return f
+
+
+def _build_tray_menu():
+    import pystray
+    from pystray import MenuItem as Item
+
+    def _lang_item(label, code):
+        def _act(icon, item):
+            _set_language_direct(code)
+
+        def _chk(item):
+            return (_forced_lang[0] or "") == code
+
+        return Item(label, _act, checked=_chk, radio=True)
+
+    def _make_mic_items():
+        items = [
+            Item(
+                "За замовчуванням (система)",
+                lambda icon, item: _select_input_device(""),
+                checked=lambda item: not INPUT_DEVICE,
+                radio=True,
+            )
+        ]
+        devs = _tray.get("devices_cache") or _list_input_devices(refresh=False)
+        for _, name, is_def in devs:
+            label = name + (" (система)" if is_def else "")
+
+            def _make_act(n):
+                return lambda icon, item: _select_input_device(n)
+
+            def _make_chk(n):
+                return lambda item: INPUT_DEVICE.lower() == n.lower()
+
+            items.append(Item(label, _make_act(name), checked=_make_chk(name), radio=True))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(Item("Оновити список мікрофонів", lambda icon, item: _refresh_tray_mics()))
+        return items
+
+    def _status_text(item):
+        mode = "АКТИВНЕ" if _active else "Очікування"
+        lang = (_forced_lang[0] or "АВТО").upper()
+        return "%s | %s | %s | VAD: %s" % (mode, lang, ENGINE, _vad["mode"])
+
+    def _toggle_text(item):
+        return "Зупинити диктування" if _active else "Почати диктування"
+
+    def _make_lang_items():
+        labels = {
+            "": "АВТО",
+            "uk": "Українська (UK)",
+            "en": "Англійська (EN)",
+            "ru": "Російська (RU)",
+            "de": "Німецька (DE)",
+        }
+        codes = []
+        for c in (LANG_CYCLE or ["", "uk", "en"]):
+            cl = c.strip().lower()
+            if cl not in codes:
+                codes.append(cl)
+        if "" not in codes:
+            codes.insert(0, "")
+        return [_lang_item(labels.get(c, c.upper()), c) for c in codes]
+
+    def _toggle_duck(icon, item):
+        global DUCK_ENABLED
+        DUCK_ENABLED = not DUCK_ENABLED
+        save_settings_file({"DUCK_ENABLED": "1" if DUCK_ENABLED else "0"})
+        log("ducking toggled -> %s (tray)" % ("ON" if DUCK_ENABLED else "OFF"))
+        if not DUCK_ENABLED:
+            _restore_volume(sync=False)
+        elif _active:
+            _duck_volume(delay=0.05)
+        _tray_refresh()
+
+    return pystray.Menu(
+        Item(_status_text, None, enabled=False),
+        Item(_toggle_text, lambda icon, item: toggle(), default=True),
+        Item("Мова", pystray.Menu(_make_lang_items)),
+        Item("Мікрофон", pystray.Menu(_make_mic_items)),
+        Item("Автоприглушення звуку", _toggle_duck, checked=lambda item: DUCK_ENABLED),
+        pystray.Menu.SEPARATOR,
+        Item("Налаштування...", lambda icon, item: _open_settings_dialog()),
+        Item("Перезавантажити словник", lambda icon, item: reload_replacements()),
+        Item("Перевстановити хук клавіатури",
+             lambda icon, item: threading.Thread(target=_reinstall_kb_hooks, args=("tray",), daemon=True).start()),
+        Item("Файли", pystray.Menu(
+            Item("Відкрити dictate.log", lambda icon, item: _open_path(LOG_FILE)),
+            Item("Відкрити settings.txt", lambda icon, item: _open_path(SETTINGS_FILE)),
+            Item("Відкрити replacements.txt", lambda icon, item: _open_path(REPL_FILE)),
+            Item("Відкрити папку проєкту", lambda icon, item: _open_path(BASE_DIR)),
+        )),
+        pystray.Menu.SEPARATOR,
+        Item("Перезапустити", lambda icon, item: restart_app()),
+        Item("Вихід", lambda icon, item: quit_app()),
+    )
+
+
+def _refresh_tray_mics():
+    _tray["devices_cache"] = _list_input_devices(refresh=True)
+    _tray_refresh()
+
+
+def _start_tray():
+    try:
+        import pystray
+        _tray["devices_cache"] = _list_input_devices(refresh=False)
+        for st in ("off", "idle", "speech", "work", "error", "fade"):
+            _tray["icons"][st] = _make_tray_icon_image(st)
+        icon = pystray.Icon(
+            "OfflineVoiceTyping",
+            _tray["icons"]["off"],
+            _tray_tooltip(),
+            _build_tray_menu(),
+        )
+        _tray["icon"] = icon
+
+        def _run():
+            try:
+                icon.run()
+            except Exception as exc:
+                log("WARNING tray exited: %s" % exc)
+
+        threading.Thread(target=_run, name="tray-icon", daemon=True).start()
+        log("tray icon started")
+    except Exception as exc:
+        log("WARNING tray unavailable: %s" % exc)
+
+
+def _stop_tray():
+    icon = _tray.get("icon")
+    if icon is not None:
+        try:
+            icon.stop()
+        except Exception:
+            pass
+        _tray["icon"] = None
+
+
+def restart_app():
+    if _shutting_down[0]:
+        return
+    _shutting_down[0] = True
+    log("restarting application...")
+    try:
+        import subprocess
+        python_exe = sys.executable
+        args = [python_exe, str(BASE_DIR / "dictate.py"), "--wait-mutex"]
+        subprocess.Popen(args, cwd=str(BASE_DIR), close_fds=True)
+    except Exception as exc:
+        log("ERROR restart spawn failed: %s" % exc)
+        _shutting_down[0] = False
+        return
+    quit_app(from_restart=True)
+
+
+def quit_app(from_restart=False):
+    if not from_restart and _shutting_down[0]:
+        return
+    _shutting_down[0] = True
+    if not from_restart:
+        log("quit requested")
+    try:
+        if _active:
+            stop_dictation()
+    except Exception:
+        pass
+    try:
+        _restore_volume_sync()
+    except Exception:
+        pass
+    _stop_tray()
+    try:
+        _stop_managed_kb_hook()
+    except Exception:
+        pass
+    try:
+        if _ui is not None:
+            _ui.root.after(0, _ui.root.quit)
+    except Exception:
+        pass
+
+
+def _single_instance(wait_sec=0.0):
     """Два екземпляри = кожна фраза вставляється двічі. Іменований м'ютекс
     Windows живе, поки живий процес, тож після краху нічого чистити не треба."""
     try:
@@ -1415,10 +3233,18 @@ def _single_instance():
         # Потрібен WinDLL(use_last_error=True) + ctypes.get_last_error().
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateMutexW.restype = ctypes.c_void_p
-        handle = k32.CreateMutexW(None, False, "Local\\UkrainianVoiceTyping")
-        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-            return False
-        _mutex.append(handle)
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        deadline = time.time() + max(0.0, wait_sec)
+        while True:
+            handle = k32.CreateMutexW(None, False, "Local\\UkrainianVoiceTyping")
+            if ctypes.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
+                _mutex.append(handle)
+                return True
+            if handle:
+                k32.CloseHandle(handle)
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.2)
     except Exception as exc:
         log("WARNING single-instance check failed: %s" % exc)
     return True
@@ -1430,13 +3256,18 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
+    _install_crash_loggers()
     log("=" * 50)
-    if not _single_instance():
-        log("another instance is already running - exiting")
+    wait_mutex = "--wait-mutex" in sys.argv
+    if not _single_instance(wait_sec=8.0 if wait_mutex else 0.0):
+        log("another instance is already running - exiting (pid=%d)" % os.getpid())
         sys.exit(0)
     model_name = {"local": LOCAL_MODEL, "chat": CHAT_MODEL}.get(ENGINE, STT_MODEL)
-    log("Dictation starting, engine=%s model=%s lang=%s"
-        % (ENGINE, model_name, LANGUAGE or "auto"))
+    log("Dictation starting, pid=%d py=%s os=%s engine=%s model=%s lang=%s vad=%s log_text=%s (%s)"
+        % (os.getpid(), sys.version.split()[0], platform.platform(),
+           ENGINE, model_name, LANGUAGE or "auto", VAD_MODE, LOG_TEXT, _fmt_mem()))
+    _disable_power_throttling()
+    threading.Thread(target=_load_silero_vad, name="vad-loader", daemon=True).start()
     if ENGINE == "local":
         log("cloud reserve: %s (used while the model loads, on failure, "
             "and for a forced language via %s)" % (STT_MODEL, LANG_HOTKEY))
@@ -1454,7 +3285,9 @@ def main():
             beep("error")
             sys.exit(1)
     try:
-        log("input device: %s" % sd.query_devices(kind="input")["name"])
+        _, dev_name, _ = _resolve_input_device(refresh=False)
+        _active_input_name[0] = dev_name
+        log("input device: %s" % dev_name)
     except Exception as exc:
         log("WARNING input device: %s" % exc)
 
@@ -1463,40 +3296,28 @@ def main():
     threading.Thread(target=paster_worker, daemon=True).start()
     threading.Thread(target=idle_watchdog, daemon=True).start()
 
-    suppressed = {k.strip().lower() for k in SUPPRESS.split(",") if k.strip()}
-    registered = []
-    # HOTKEY=none - жодних окремих клавіш, лише подвійний Ctrl (19.11.2026:
-    # Num Lock / Scroll Lock / Pause заважали PrintScreen і роботі).
-    for combo in [c.strip() for c in HOTKEY.split(",") if c.strip()]:
-        if combo.lower() in ("none", "off", "-"):
-            continue
-        try:
-            keyboard.add_hotkey(combo, make_toggle(combo),
-                                suppress=combo.lower() in suppressed)
-            registered.append(combo)
-        except Exception as exc:
-            log("WARNING hotkey %r not registered: %s" % (combo, exc))
-    if not registered and not DOUBLE_TAP:
-        log("ERROR: no hotkey could be registered")
-        beep("error")
-        sys.exit(1)
-    log("hotkeys: %s" % (", ".join(registered) or "none (double tap only)"))
-    if LANG_HOTKEY:
-        try:
-            keyboard.add_hotkey(LANG_HOTKEY, cycle_language)
-            log("language switch: %s (cycle: %s)"
-                % (LANG_HOTKEY, " -> ".join(x or "auto" for x in LANG_CYCLE)))
-        except Exception as exc:
-            log("WARNING language hotkey: %s" % exc)
-    if DOUBLE_TAP:
-        try:
-            install_double_tap(DOUBLE_TAP)
-            log("double tap: %s" % DOUBLE_TAP)
-        except Exception as exc:
-            log("WARNING double tap %r failed: %s" % (DOUBLE_TAP, exc))
+    # Register hotkeys & install a managed WH_KEYBOARD_LL hook so sleep recovery
+    # can cleanly unhook and reinstall it after Modern Standby.
+    with _kb_hook_lock:
+        hook_ok = _start_managed_kb_hook()
+        registered = _register_all_hotkeys(log_details=True)
+        if not registered and not DOUBLE_TAP:
+            log("ERROR: no hotkey could be registered")
+            beep("error")
+            sys.exit(1)
+        hhook = _kb_hook_state.get("hhook")
+        log("kb hook installed: ok=%s hhook=%s"
+            % (hook_ok, ("0x%x" % hhook) if hhook else "none"))
+    atexit.register(_stop_managed_kb_hook)
+
+    if SLEEP_RECOVERY:
+        threading.Thread(target=_power_monitor_worker, name="power-monitor", daemon=True).start()
+    if SLEEP_RECOVERY or KEEP_WARM_SEC > 0:
+        threading.Thread(target=_health_watchdog_worker, name="health-watchdog", daemon=True).start()
 
     _ui = Badge()
-    log("ready")
+    _start_tray()
+    log("ready (%s)" % _fmt_mem())
     # 19.11: при HOTKEY=none список порожній - падали з IndexError одразу
     # після "ready", програма тихо зникала.
     start_key = registered[0] if registered else "2× %s" % (DOUBLE_TAP or "?")
