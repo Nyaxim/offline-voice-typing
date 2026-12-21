@@ -29,6 +29,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
+# OpenBLAS (bundled with numpy) reserves ~480 MB of committed memory and extra
+# idle threads by default. sherpa-onnx/onnxruntime uses its own C++ thread pool,
+# so pinning BLAS to 1 thread saves memory with zero impact on ASR latency.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 import numpy as np
 import requests
 import sounddevice as sd
