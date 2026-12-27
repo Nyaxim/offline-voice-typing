@@ -13,6 +13,7 @@ https://github.com/alex80674097219/ukrainian-voice-typing
 import atexit
 import base64
 import ctypes
+import gc
 import io
 import os
 import platform
@@ -82,6 +83,13 @@ LOCAL_QUANT = cfg("LOCAL_QUANT", "int8").strip().lower()
 LOCAL_THREADS = int(cfg("LOCAL_THREADS", "8"))
 # Якщо локальна модель впала або ще вантажиться - фраза йде у хмару.
 LOCAL_FALLBACK = cfg("LOCAL_FALLBACK", "1").strip().lower() not in ("0", "no", "")
+# Режим економії RAM (для тестування): 1 = вантажити модель лише під час диктування
+# і вивантажувати через LOCAL_UNLOAD_DELAY сек після вимкнення. 0 = завжди в пам'яті.
+LOCAL_ON_DEMAND = cfg("LOCAL_ON_DEMAND", "0").strip().lower() not in ("0", "no", "")
+LOCAL_UNLOAD_DELAY = float(cfg("LOCAL_UNLOAD_DELAY", "60"))
+# Через скільки секунд після запуску тихо прогріти файловий кеш ОС (0 = вимкнути).
+# Читає файли моделі один раз (без зносу SSD і без росту RAM процесу).
+LOCAL_PRECACHE_DELAY = float(cfg("LOCAL_PRECACHE_DELAY", "180"))
 # Періодичний тихий прогрів локальної моделі у простої (сек), щоб Windows
 # рідше стискала/витісняла її сторінки з фізичної RAM. 0 = вимкнути.
 KEEP_WARM_SEC = float(cfg("KEEP_WARM_SEC", "300"))
@@ -207,6 +215,7 @@ TRANSCRIBE_PROMPT = (
 )
 
 _active = False
+_starting = False
 _stream = None
 _pasting = threading.Event()
 _state_lock = threading.RLock()
@@ -802,6 +811,97 @@ def _sherpa_pick_file(model_dir, stem):
     raise FileNotFoundError("Missing %s(.int8).onnx in %s" % (stem, model_dir))
 
 
+_local_load_lock = threading.Lock()
+_local_unload_timer = [None]
+_local_gen = [0]
+
+
+def _cancel_local_unload():
+    t = _local_unload_timer[0]
+    _local_unload_timer[0] = None
+    if t is not None:
+        try:
+            t.cancel()
+        except Exception:
+            pass
+
+
+def _ensure_local_loaded():
+    if _local["model"] is not None:
+        return True
+    with _local_load_lock:
+        if _local["model"] is not None:
+            return True
+        _local["error"] = None
+        _load_local_model()
+        return _local["model"] is not None
+
+
+def _unload_local_model(expected_gen):
+    with _local_load_lock:
+        if _active or _local_gen[0] != expected_gen:
+            return
+        if _local["model"] is None:
+            return
+        before = _fmt_mem()
+        with _local["lock"]:
+            _local["model"] = None
+            _local["error"] = None
+        gc.collect()
+        log("local model unloaded (on-demand): %s -> %s" % (before, _fmt_mem()))
+
+
+def _precache_local_model_files():
+    """Read local model files once into the OS standby file cache."""
+    if _local["model"] is not None or _active or LOCAL_BACKEND != "sherpa":
+        return
+    t0 = time.time()
+    total_bytes = 0
+    try:
+        model_dir = Path(LOCAL_MODEL)
+        if not model_dir.is_absolute():
+            model_dir = BASE_DIR / model_dir
+        files = [
+            Path(_sherpa_pick_file(model_dir, "encoder")),
+            Path(_sherpa_pick_file(model_dir, "decoder")),
+            Path(_sherpa_pick_file(model_dir, "joiner")),
+            model_dir / "tokens.txt",
+        ]
+        buf = bytearray(4 * 1024 * 1024)
+        mv = memoryview(buf)
+        for p in files:
+            if not p.exists():
+                continue
+            with open(p, "rb") as fh:
+                while True:
+                    if _active or _local["model"] is not None:
+                        return
+                    n = fh.readinto(buf)
+                    if not n:
+                        break
+                    total_bytes += n
+        del mv, buf
+        log("local model precached (os cache): %.0f MB in %.2f s (%s)"
+            % (total_bytes / (1024.0 * 1024.0), time.time() - t0, _fmt_mem()))
+    except Exception as exc:
+        log("WARNING local model precache failed: %s" % exc)
+
+
+def _schedule_local_unload():
+    if not LOCAL_ON_DEMAND:
+        return
+    _cancel_local_unload()
+    gen = _local_gen[0]
+    delay = max(0.0, float(LOCAL_UNLOAD_DELAY))
+    if delay <= 0.0:
+        threading.Thread(target=_unload_local_model, args=(gen,), daemon=True).start()
+        return
+    t = threading.Timer(delay, _unload_local_model, args=(gen,))
+    t.daemon = True
+    _local_unload_timer[0] = t
+    t.start()
+
+
 def _load_local_model():
     t0 = time.time()
     try:
@@ -922,8 +1022,23 @@ def _guess_lang(text):
     return "?"
 
 
+def clean_local(text):
+    if not text:
+        return text
+    t = _FILLER_RX.sub("", text)
+    t = re.sub(r"\s{2,}", " ", t).strip(" ,")
+    if t and t != text.strip():
+        # Після вирізаного "Е-е" на початку речення - велика літера.
+        t = t[0].upper() + t[1:]
+        t = re.sub(r"([.!?]\s+)(\w)", lambda m: m.group(1) + m.group(2).upper(), t)
+    return t
+
+
 def transcribe_local(data):
     model = _local["model"]
+    if model is None and LOCAL_ON_DEMAND:
+        _ensure_local_loaded()
+        model = _local["model"]
     if model is None:
         raise RuntimeError(_local["error"] or "model still loading")
     with wave.open(io.BytesIO(data)) as wf:
@@ -938,6 +1053,7 @@ def transcribe_local(data):
             text = (stream.result.text or "").strip()
         else:
             text = (model.recognize(audio, sample_rate=sr) or "").strip()
+    text = clean_local(text)
     _last_lang[0] = _guess_lang(text)
     return text
 
@@ -1303,7 +1419,7 @@ def archive(data, text):
 
 
 def audio_callback(indata, frames, time_info, status):
-    if _active:
+    if _active or _starting:
         _audio_q.put(indata[:, 0].copy())
 
 
@@ -1410,6 +1526,9 @@ def paster_worker():
     """Pastes results strictly in the order the phrases were spoken."""
     first = True
     joining = [False]   # попередню фразу лишили без крапки
+    last_paste_ts = 0.0
+    last_paste_end = ""
+    session_gap_sec = 15.0
     while True:
         fut = _out_q.get()
         if fut is None:
@@ -1432,7 +1551,15 @@ def paster_worker():
                     text = join_previous(text)
                 archive(data, text)
                 # "P" + пауза + "дробь 16" -> "P/16", а не "P /16".
-                glue = first or (joining[0] and text.startswith("/"))
+                # Між двома швидкими сесіями диктування ставимо пробіл,
+                # щоб не склеювалося "працює.Щойно".
+                recently_pasted = (
+                    last_paste_ts > 0.0
+                    and (time.time() - last_paste_ts) < session_gap_sec
+                    and bool(last_paste_end)
+                    and not last_paste_end.isspace()
+                )
+                glue = (first and not recently_pasted) or (joining[0] and text.startswith("/"))
                 try:
                     paste(text if glue else " " + text)
                 except Exception as exc:
@@ -1444,6 +1571,8 @@ def paster_worker():
                     continue
                 first = False
                 joining[0] = continues
+                last_paste_ts = time.time()
+                last_paste_end = text[-1]
         except Exception as exc:
             log("ERROR transcribe: %s" % exc)
             ui("error", "помилка розпізнавання")
@@ -1460,6 +1589,12 @@ def segmenter_worker():
     floor = [None]
     last = [None]   # (seq, коли фразу відрізали) - для склейки після паузи
     preroll = deque(maxlen=max(1, int(PRE_ROLL_SEC / BLOCK_SEC)))
+    preroll_samples = max(BLOCK, int(PRE_ROLL_SEC * SAMPLE_RATE))
+    silero_min_pad = int(0.15 * SAMPLE_RATE)
+    silero_hist_keep = int((MAX_PHRASE + 5.0) * SAMPLE_RATE)
+    silero_hist = deque()   # (start_sample_idx, float32_block)
+    silero_total = [0]
+    silero_last_end = [0]
     phrase = []
     voiced = 0
     voiced_sec = 0.0
@@ -1467,34 +1602,60 @@ def segmenter_worker():
     speaking = False
     silero_speaking = False
 
-    def _emit_phrase(audio, voiced_s, via_silero=False):
+    def _silero_slice(start_idx, end_idx):
+        if end_idx <= start_idx or not silero_hist:
+            return np.empty(0, dtype=np.float32)
+        parts = []
+        for b_start, b_arr in silero_hist:
+            b_end = b_start + len(b_arr)
+            if b_end <= start_idx:
+                continue
+            if b_start >= end_idx:
+                break
+            lo = max(0, start_idx - b_start)
+            hi = min(len(b_arr), end_idx - b_start)
+            if hi > lo:
+                parts.append(b_arr[lo:hi])
+        return np.concatenate(parts) if parts else np.empty(0, dtype=np.float32)
+
+    def _prepend_silero_preroll(seg_start, samples):
+        want_start = max(silero_last_end[0], seg_start - preroll_samples)
+        pre = _silero_slice(want_start, seg_start)
+        if len(pre) < silero_min_pad:
+            pad = np.zeros(silero_min_pad - len(pre), dtype=np.float32)
+            pre = np.concatenate([pad, pre]) if len(pre) else pad
+        silero_last_end[0] = max(silero_last_end[0], seg_start + len(samples))
+        return np.concatenate([pre, samples]) if len(pre) else samples
+
+    def _emit_phrase(audio, voiced_s, via_silero=False, raw_dur=None):
         dur = len(audio) / float(SAMPLE_RATE)
+        check_dur = raw_dur if raw_dur is not None else dur
         peak = float(np.abs(audio).max()) if audio.size else 0.0
         if via_silero:
-            if dur < MIN_PHRASE:
+            if check_dur < MIN_PHRASE:
                 _stats["drop"] += 1
-                log("drop[silero]: too short %.2fs peak=%.4f" % (dur, peak))
+                log("drop[silero]: too short %.2fs peak=%.4f" % (check_dur, peak))
                 return
             if peak < MIN_PEAK * 0.5:
                 _stats["drop"] += 1
-                log("drop[silero]: too quiet %.2fs peak=%.4f" % (dur, peak))
+                log("drop[silero]: too quiet %.2fs peak=%.4f" % (check_dur, peak))
                 return
         else:
             noise = floor[0] if floor[0] else 0.0
             gate = max(MIN_PEAK, noise * PEAK_SNR)
-            if dur < MIN_PHRASE:
+            if check_dur < MIN_PHRASE:
                 _stats["drop"] += 1
-                log("drop: too short %.2fs peak=%.4f" % (dur, peak))
+                log("drop: too short %.2fs peak=%.4f" % (check_dur, peak))
                 return
             if peak < gate:
                 _stats["drop"] += 1
                 log("drop: too quiet %.2fs peak=%.4f gate=%.4f noise=%.4f"
-                    % (dur, peak, gate, noise))
+                    % (check_dur, peak, gate, noise))
                 return
             if voiced_s < MIN_VOICED:
                 _stats["drop"] += 1
                 log("drop: only %.2fs voiced in %.2fs peak=%.4f"
-                    % (voiced_s, dur, peak))
+                    % (voiced_s, check_dur, peak))
                 return
         _seq[0] += 1
         now = time.time()
@@ -1517,10 +1678,13 @@ def segmenter_worker():
         emitted = False
         while not vad_obj.empty():
             seg = vad_obj.front
+            seg_start = int(seg.start)
             samples = np.asarray(seg.samples, dtype=np.float32)
             vad_obj.pop()
             if samples.size:
-                _emit_phrase(samples, len(samples) / float(SAMPLE_RATE), via_silero=True)
+                raw_dur = len(samples) / float(SAMPLE_RATE)
+                padded = _prepend_silero_preroll(seg_start, samples)
+                _emit_phrase(padded, raw_dur, via_silero=True, raw_dur=raw_dur)
                 emitted = True
         return emitted
 
@@ -1544,13 +1708,22 @@ def segmenter_worker():
             flush()
             floor[0] = None
             preroll.clear()
+            silero_hist.clear()
+            silero_total[0] = 0
+            silero_last_end[0] = 0
             continue
 
         if vad_obj is not None:
             try:
+                fblock = block.astype(np.float32, copy=False)
+                silero_hist.append((silero_total[0], fblock))
+                silero_total[0] += len(fblock)
+                cutoff = silero_total[0] - silero_hist_keep
+                while silero_hist and silero_hist[0][0] + len(silero_hist[0][1]) < cutoff:
+                    silero_hist.popleft()
                 with _vad["lock"]:
                     if _vad["obj"] is vad_obj:
-                        vad_obj.accept_waveform(block.astype(np.float32, copy=False))
+                        vad_obj.accept_waveform(fblock)
                         detected = bool(vad_obj.is_speech_detected())
                         if detected and not silero_speaking:
                             silero_speaking = True
@@ -1570,6 +1743,9 @@ def segmenter_worker():
                     _vad["obj"] = None
                     _vad["mode"] = "rms"
                 silero_speaking = False
+                silero_hist.clear()
+                silero_total[0] = 0
+                silero_last_end[0] = 0
 
         rms = float(np.sqrt(np.mean(block ** 2)))
         # Рівень шуму має падати швидко і зростати майже ніколи. Інакше
@@ -1802,28 +1978,32 @@ def _restore_volume_sync():
 
 
 def start_dictation():
-    global _active, _stream
+    global _active, _starting, _stream
     with _state_lock:
         if _active:
             return
         with _audio_lock:
             dev_idx, dev_name, fell_back = _resolve_input_device(refresh=True)
             try:
+                _starting = True
                 _stream = sd.InputStream(device=dev_idx, samplerate=SAMPLE_RATE,
                                          channels=CHANNELS, blocksize=BLOCK,
                                          callback=audio_callback)
                 _stream.start()
             except Exception as exc:
+                _starting = False
                 log("WARNING mic %r failed (%s) - retrying default device" % (dev_name, exc))
                 try:
                     sd._terminate()
                     sd._initialize()
                     dev_name = sd.query_devices(kind="input")["name"].strip()
+                    _starting = True
                     _stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS,
                                              blocksize=BLOCK, callback=audio_callback)
                     _stream.start()
                     fell_back = True
                 except Exception as exc2:
+                    _starting = False
                     log("ERROR microphone: %s" % exc2)
                     ui("error", "немає мікрофона")
                     beep("error")
@@ -1834,8 +2014,14 @@ def start_dictation():
             if prev_dev and prev_dev != dev_name:
                 log("audio input switched: %r -> %r" % (prev_dev, dev_name))
         _active = True
+        _starting = False
     _last_voice[0] = time.time()
     _quiet_run[0] = 0
+    if LOCAL_ON_DEMAND and ENGINE == "local":
+        _local_gen[0] += 1
+        _cancel_local_unload()
+        if _local["model"] is None:
+            threading.Thread(target=_ensure_local_loaded, name="local-on-demand", daemon=True).start()
     extra = " (fallback)" if fell_back else ""
     log("dictation ON (mic=%s%s, vad=%s, duck=%s)"
         % (_active_input_name[0], extra, _vad["mode"],
@@ -1884,6 +2070,8 @@ def stop_dictation():
         _stream = None
     _audio_q.put(None)
     _tx_q.put(None)
+    if LOCAL_ON_DEMAND and ENGINE == "local":
+        _schedule_local_unload()
     _restore_volume(sync=False)
     log("dictation OFF")
     _log_session_summary()
@@ -3277,7 +3465,16 @@ def main():
     if ENGINE == "local":
         log("cloud reserve: %s (used while the model loads, on failure, "
             "and for a forced language via %s)" % (STT_MODEL, LANG_HOTKEY))
-        threading.Thread(target=_load_local_model, daemon=True).start()
+        if LOCAL_ON_DEMAND:
+            log("local model mode: on-demand (loads on dictation ON, unloads %.0fs after OFF)"
+                % LOCAL_UNLOAD_DELAY)
+            if LOCAL_PRECACHE_DELAY > 0:
+                log("local model precache scheduled in %.0fs" % LOCAL_PRECACHE_DELAY)
+                pt = threading.Timer(LOCAL_PRECACHE_DELAY, _precache_local_model_files)
+                pt.daemon = True
+                pt.start()
+        else:
+            threading.Thread(target=_load_local_model, daemon=True).start()
     elif ENGINE == "stt":
         log("cloud reserve (hedge): %s" % (STT_RESERVE or "same model"))
         if LOCAL_FALLBACK:
