@@ -179,6 +179,10 @@ IDLE_WARN = float(cfg("IDLE_WARN", "10"))
 MAX_PARALLEL = int(cfg("MAX_PARALLEL", "3"))
 PASTE_DELAY = float(cfg("PASTE_DELAY", "0.05"))
 MIN_PHRASE = float(cfg("MIN_PHRASE", "0.7"))
+SHORT_PAD_SEC = float(cfg("SHORT_PAD_SEC", "0.4"))
+SHORT_MERGE_SEC = float(cfg("SHORT_MERGE_SEC", "1.5"))
+SHORT_HOLD_SEC = float(cfg("SHORT_HOLD_SEC", "0.5"))
+DEVICE_REFRESH_SEC = float(cfg("DEVICE_REFRESH_SEC", "300"))
 MAX_PHRASE = 25.0
 PRE_ROLL_SEC = 0.30
 # Поріг тиші раніше був абсолютним (0.030). Це працювало, поки мікрофон
@@ -217,6 +221,7 @@ TRANSCRIBE_PROMPT = (
 _active = False
 _starting = False
 _stream = None
+_cb_stats = {"frames": 0, "flags": 0, "t_on": 0.0}
 _pasting = threading.Event()
 _state_lock = threading.RLock()
 _audio_q = queue.Queue()
@@ -1045,6 +1050,9 @@ def transcribe_local(data):
         sr = wf.getframerate()
         pcm = wf.readframes(wf.getnframes())
     audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    if SHORT_PAD_SEC > 0 and (len(audio) / float(sr)) < 1.8:
+        pad = np.zeros(int(SHORT_PAD_SEC * sr), dtype=np.float32)
+        audio = np.concatenate([pad, audio, pad])
     with _local["lock"]:
         if _local["backend"] == "sherpa":
             stream = model.create_stream()
@@ -1407,11 +1415,11 @@ def archive(data, text):
     try:
         d = BASE_DIR / "phrases"
         d.mkdir(exist_ok=True)
-        stamp = datetime.now().strftime("%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
         (d / ("%s.wav" % stamp)).write_bytes(data)
         with open(d / "index.txt", "a", encoding="utf-8") as fh:
             fh.write("%s.wav\t%s\n" % (stamp, text))
-        old = sorted(d.glob("*.wav"))[:-40]
+        old = sorted(d.glob("*.wav"), key=lambda p: p.stat().st_mtime)[:-40]
         for f in old:
             f.unlink(missing_ok=True)
     except Exception:
@@ -1419,7 +1427,10 @@ def archive(data, text):
 
 
 def audio_callback(indata, frames, time_info, status):
+    if status:
+        _cb_stats["flags"] += 1
     if _active or _starting:
+        _cb_stats["frames"] += frames
         _audio_q.put(indata[:, 0].copy())
 
 
@@ -1473,7 +1484,7 @@ def _do_transcribe(item):
             ui("show", "тихий мікрофон - перевірте рівень входу", True)
     elif _quiet_run[0] < 3:
         _quiet_run[0] = 0
-    if text and is_filler(text, dur, peak):
+    if text and _last_engine[0] != "local" and is_filler(text, dur, peak):
         log("drop: filler hallucination %s (%.1fs peak=%.4f)"
             % (repr(text) if LOG_TEXT else _log_text_preview(text), dur, peak))
         return None, None, seq, cut_at
@@ -1510,16 +1521,54 @@ def _do_transcribe(item):
 
 
 def dispatcher_worker():
-    """Sends phrases to the API in parallel - network waits overlap."""
+    """Sends phrases to the API in parallel - network waits overlap.
+    Optionally holds very short phrases briefly to merge with the next one
+    before recognition so the model has more context."""
     pool = ThreadPoolExecutor(max_workers=MAX_PARALLEL,
                               thread_name_prefix="stt")
+    pending = None
+
+    def _submit(item):
+        ui("work", "... розпізнаю")
+        _out_q.put(pool.submit(_do_transcribe, item))
+
+    def _merge(a, b):
+        a_aud, a_dur, a_peak, a_vs, a_seq, a_cut = a
+        b_aud, b_dur, b_peak, b_vs, b_seq, b_cut = b
+        gap = np.zeros(int(0.15 * SAMPLE_RATE), dtype=np.float32)
+        merged = np.concatenate([a_aud.astype(np.float32, copy=False), gap,
+                                 b_aud.astype(np.float32, copy=False)])
+        m_dur = len(merged) / float(SAMPLE_RATE)
+        log("merge: %.2fs + %.2fs -> %.2fs" % (a_dur, b_dur, m_dur))
+        return (merged, m_dur, max(a_peak, b_peak), a_vs + b_vs, b_seq, b_cut)
+
     while True:
+        if pending is not None:
+            try:
+                nxt = _tx_q.get(timeout=max(0.05, SHORT_HOLD_SEC))
+            except queue.Empty:
+                _submit(pending)
+                pending = None
+                continue
+            if nxt is None:
+                _submit(pending)
+                pending = None
+                _out_q.put(None)
+                continue
+            combined = _merge(pending, nxt)
+            pending = None
+            _submit(combined)
+            continue
+
         item = _tx_q.get()
         if item is None:
             _out_q.put(None)
             continue
-        ui("work", "... розпізнаю")
-        _out_q.put(pool.submit(_do_transcribe, item))
+        dur = item[1]
+        if SHORT_MERGE_SEC > 0 and SHORT_HOLD_SEC > 0 and dur < SHORT_MERGE_SEC:
+            pending = item
+            continue
+        _submit(item)
 
 
 def paster_worker():
@@ -1977,13 +2026,62 @@ def _restore_volume_sync():
     _restore_volume(sync=True)
 
 
+_refresh_timer = [None]
+
+
+def _cancel_idle_refresh():
+    t = _refresh_timer[0]
+    _refresh_timer[0] = None
+    if t is not None:
+        try:
+            t.cancel()
+        except Exception:
+            pass
+
+
+def _schedule_idle_refresh(delay=None):
+    _cancel_idle_refresh()
+    if delay is None:
+        delay = max(0.0, float(LOCAL_UNLOAD_DELAY))
+    t = threading.Timer(delay, _bg_refresh_devices, args=("idle-after-stop",))
+    t.daemon = True
+    _refresh_timer[0] = t
+    t.start()
+
+
+def _bg_refresh_devices(reason):
+    """Safely refresh PortAudio device list while idle without blocking start_dictation().
+    Lock order matches start_dictation(): _state_lock -> _audio_lock."""
+    if not _state_lock.acquire(blocking=False):
+        return
+    try:
+        if _active or _starting:
+            return
+        if not _audio_lock.acquire(blocking=False):
+            return
+        try:
+            if _active or _starting:
+                return
+            t0 = time.perf_counter()
+            _refresh_portaudio()
+            ms = (time.perf_counter() - t0) * 1000.0
+            if ms >= 50.0 or reason != "periodic":
+                log("audio devices refreshed (%s) in %.0f ms" % (reason, ms))
+        finally:
+            _audio_lock.release()
+    finally:
+        _state_lock.release()
+
+
 def start_dictation():
     global _active, _starting, _stream
     with _state_lock:
         if _active:
             return
         with _audio_lock:
-            dev_idx, dev_name, fell_back = _resolve_input_device(refresh=True)
+            t0 = time.perf_counter()
+            dev_idx, dev_name, fell_back = _resolve_input_device(refresh=False)
+            t1 = time.perf_counter()
             try:
                 _starting = True
                 _stream = sd.InputStream(device=dev_idx, samplerate=SAMPLE_RATE,
@@ -2009,6 +2107,8 @@ def start_dictation():
                     beep("error")
                     _stream = None
                     return
+            t2 = time.perf_counter()
+            _cb_stats.update(frames=0, flags=0, t_on=t2)
             prev_dev = _active_input_name[0]
             _active_input_name[0] = dev_name
             if prev_dev and prev_dev != dev_name:
@@ -2017,6 +2117,7 @@ def start_dictation():
         _starting = False
     _last_voice[0] = time.time()
     _quiet_run[0] = 0
+    _cancel_idle_refresh()
     if LOCAL_ON_DEMAND and ENGINE == "local":
         _local_gen[0] += 1
         _cancel_local_unload()
@@ -2026,6 +2127,8 @@ def start_dictation():
     log("dictation ON (mic=%s%s, vad=%s, duck=%s)"
         % (_active_input_name[0], extra, _vad["mode"],
            ("÷%g" % DUCK_DIVISOR) if DUCK_ENABLED else "off"))
+    log("start timing: device refresh %.0f ms, stream open %.0f ms"
+        % ((t1 - t0) * 1000, (t2 - t1) * 1000))
     beep("on")
     _duck_volume(delay=0.22)
     ui("idle", "* диктування увімкнено")
@@ -2073,6 +2176,10 @@ def stop_dictation():
     if LOCAL_ON_DEMAND and ENGINE == "local":
         _schedule_local_unload()
     _restore_volume(sync=False)
+    wall = time.perf_counter() - _cb_stats["t_on"]
+    got = _cb_stats["frames"] / float(SAMPLE_RATE)
+    log("audio: captured %.2fs of %.2fs wall, lost ~%.2fs, status flags=%d"
+        % (got, wall, max(0.0, wall - got), _cb_stats["flags"]))
     log("dictation OFF")
     _log_session_summary()
     beep("off")
@@ -2080,6 +2187,7 @@ def stop_dictation():
     _tray_set_state("off")
     _tray_refresh()
     threading.Timer(1.6, lambda: _ui and _ui.hide()).start()
+    _schedule_idle_refresh()
 
 
 # Num Lock / Scroll Lock also flip a Windows state we do not want to change.
@@ -2629,6 +2737,7 @@ def _health_watchdog_worker():
     the local model warm in physical RAM while idle."""
     prev_wall = time.time()
     last_warm_mono = time.monotonic()
+    last_dev_refresh_mono = time.monotonic()
     _recovery_state["last_health_log_mono"] = time.monotonic()
     while True:
         time.sleep(5.0)
@@ -2668,6 +2777,13 @@ def _health_watchdog_worker():
             if now_mono - last_warm_mono >= KEEP_WARM_SEC:
                 _warmup_local_model("keep-warm", quiet_if_healthy=True)
                 last_warm_mono = time.monotonic()
+
+        # Periodically refresh PortAudio device list in background so start_dictation()
+        # does not pay ~445 ms on every session start.
+        if DEVICE_REFRESH_SEC > 0 and not _active and not display_off:
+            if now_mono - last_dev_refresh_mono >= DEVICE_REFRESH_SEC:
+                _bg_refresh_devices("periodic")
+                last_dev_refresh_mono = time.monotonic()
 
 
 # ----------------------------------------------------- tray & settings UI ---
