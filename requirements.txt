@@ -6,6 +6,8 @@ pyperclip>=1.8
 # Local offline engine (Parakeet TDT 0.6B v3 via onnxruntime, CPU only).
 # The ~700 MB model is downloaded into models\ on first start.
 onnx-asr[cpu,hub]>=0.12
+# Local Ukrainian fine-tune (Geode Parakeet UK) and Silero VAD backend.
+sherpa-onnx>=2.0
 pystray>=0.19
 pillow>=10.0
 pycaw>=2026

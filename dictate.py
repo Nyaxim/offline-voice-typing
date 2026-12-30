@@ -1171,11 +1171,22 @@ def paste(text):
                 old = None
         except Exception:
             old = None
-        for mod in ("ctrl", "alt", "shift", "windows"):
-            try:
-                keyboard.release(mod)
-            except Exception:
-                pass
+        # Знімаємо лише ті модифікатори, які справді натиснуті: сліпий
+        # release("alt") шле синтетичний Alt key-up і вмикає KeyTips
+        # (підказки з літерами) на стрічці Outlook/Office, перехоплюючи фокус.
+        _u32 = ctypes.windll.user32
+        _mod_vks = (
+            ("ctrl", (0xA2, 0xA3)),
+            ("alt", (0xA4, 0xA5)),
+            ("shift", (0xA0, 0xA1)),
+            ("windows", (0x5B, 0x5C)),
+        )
+        for mod, vks in _mod_vks:
+            if any(_u32.GetAsyncKeyState(vk) & 0x8000 for vk in vks):
+                try:
+                    keyboard.release(mod)
+                except Exception:
+                    pass
         # Буфер обміну в Windows - спільний ресурс: поки інша програма
         # (скріншот, Telegram, браузер) його тримає, OpenClipboard падає.
         # 13.09 так втратилося 5 фраз поспіль. 09.11: 8 спроб за 0.4 с - це
